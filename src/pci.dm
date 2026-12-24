@@ -1226,7 +1226,8 @@ impl IvshmemPci
       0x05_u8, 0x00_u8, 0x00_u8, 1_u8, 0_u8
     )
     d.set_subsystem!(IVSHMEM_SUBSYS_VENDOR, IVSHMEM_SUBSYS_DEVICE)
-    d.set_irq!(@irq_line, 1_u8)
+    # ivshmem-plain (Rev 0x01) has no interrupts (Interrupt Pin = 0)
+    d.set_irq!(0_u8, 0_u8)
     # BAR0 (0x10): 256-byte 32-bit non-prefetchable MMIO ivshmem register stub
     d.add_bar!(PciBar.mmio32_exact(0_u8, @ctrl_gpa, IVSHMEM_BAR0_SIZE, false))
     # BAR2+BAR3 (0x18..0x1C): 64-bit prefetchable MMIO SHM window (flags 0x0C)

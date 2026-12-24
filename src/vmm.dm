@@ -1244,7 +1244,7 @@ impl VirtualMachine
       end
       vsock_pci_slot = pci_bus.alloc_dev_slot!
       vs_bar0 = pci_bus.alloc_mmio32!(8192_u64)
-      vsock_bar4_gpa = pci_bus.alloc_mmio64!(16384_u64)
+      vsock_bar4_gpa = pci_bus.alloc_mmio32!(16384_u64)
       vsock_irq_line = acpi.pci_prt_gsi(vsock_pci_slot.to_u64, 0_u64).to_u8
       pci_bus.add_device!(pci.PciDeviceConfig.virtio_vsock(
         vsock_pci_slot, vs_bar0, vsock_bar4_gpa, vsock_irq_line, 0_u8, 0_u8, 4_u16
