@@ -226,7 +226,7 @@ impl PflashCfi01
   # Open a file-backed CFI PFlash device (e.g., per-VM RW `OVMF_VARS.fd`)
   pub def open(
     base_gpa: UInt64,
-    path: Str,
+    path: StrView,
     read_only: Bool = false,
     sector_size: UInt64 = PFLASH_DEFAULT_SECTOR_SIZE
   ) -> Result[PflashCfi01, String]

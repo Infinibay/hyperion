@@ -26,6 +26,9 @@ import ahci
 import hda
 import vhost
 import fb_shm
+import observability as obs
+import hyperbus as hbus
+import snapshot as snap
 import std.io.fs
 import std.os.sys
 
@@ -60,7 +63,7 @@ pub struct VmDiskSpec
 end
 
 impl VmDiskSpec
-  pub def raw_disk(path: Str, serial: Str = "disk0", cache_mode: Str = "writeback", bus: Str = "") -> VmDiskSpec
+  pub def raw_disk(path: StrView, serial: StrView = "disk0", cache_mode: StrView = "writeback", bus: StrView = "") -> VmDiskSpec
     VmDiskSpec.new(
       id: serial.to_string,
       path: path.to_string,
@@ -74,7 +77,7 @@ impl VmDiskSpec
     )
   end
 
-  pub def iso_cdrom(path: Str, serial: Str = "cdrom0") -> VmDiskSpec
+  pub def iso_cdrom(path: StrView, serial: StrView = "cdrom0") -> VmDiskSpec
     VmDiskSpec.new(
       id: serial.to_string,
       path: path.to_string,
@@ -139,6 +142,8 @@ pub struct VmConfig
   pidfile_path: String
   serial_stdout: Bool
   interactive_serial: Bool
+  enable_hyperbus: Bool
+  sandbox: Bool
 end
 
 def default_mac_bytes -> Array[UInt8]
@@ -154,7 +159,7 @@ end
 
 impl VmConfig
   pub def new_default(
-    name: Str = "hyperion-vm",
+    name: StrView = "hyperion-vm",
     vcpus: UInt32 = 1_u32,
     ram_mib: UInt64 = 128_u64
   ) -> VmConfig
@@ -201,21 +206,31 @@ impl VmConfig
       ctl_socket_path: "".to_string,
       pidfile_path: "".to_string,
       serial_stdout: false,
-      interactive_serial: false
+      interactive_serial: false,
+      enable_hyperbus: false,
+      sandbox: false
     )
+  end
+
+  pub def with_hyperbus!(enabled: Bool = true)
+    @enable_hyperbus = enabled
+  end
+
+  pub def with_sandbox!(enabled: Bool = true)
+    @sandbox = enabled
   end
 
   pub def with_q35!(enabled: Bool = true)
     @use_q35 = enabled
   end
 
-  pub def with_uefi!(code_path: Str, vars_path: Str = "", secure_boot: Bool = false)
+  pub def with_uefi!(code_path: StrView, vars_path: StrView = "", secure_boot: Bool = false)
     @uefi_code_path = code_path.to_string
     @uefi_vars_path = vars_path.to_string
     @secure_boot = secure_boot
   end
 
-  pub def with_tpm!(enabled: Bool = true, socket_path: Str = "")
+  pub def with_tpm!(enabled: Bool = true, socket_path: StrView = "")
     @enable_tpm = enabled
     @tpm_socket_path = socket_path.to_string
   end
@@ -224,27 +239,27 @@ impl VmConfig
     @hyperv = if enabled then x86_cpu.HypervConfig.win11_defaults else x86_cpu.HypervConfig.disabled end
   end
 
-  pub def add_disk!(path: Str, serial: Str = "disk0", cache_mode: Str = "writeback", bus: Str = "")
+  pub def add_disk!(path: StrView, serial: StrView = "disk0", cache_mode: StrView = "writeback", bus: StrView = "")
     @disks.push!(VmDiskSpec.raw_disk(path, serial, cache_mode, bus))
   end
 
-  pub def add_cdrom!(path: Str, serial: Str = "cdrom0")
+  pub def add_cdrom!(path: StrView, serial: StrView = "cdrom0")
     @disks.push!(VmDiskSpec.iso_cdrom(path, serial))
   end
 
-  pub def with_net!(tap_ifname: Str, mac_addr: Array[UInt8], queues: UInt16 = 1_u16, vhost: Bool = false)
+  pub def with_net!(tap_ifname: StrView, mac_addr: Array[UInt8], queues: UInt16 = 1_u16, vhost: Bool = false)
     @tap_ifname = tap_ifname.to_string
     @mac_addr = mac_addr
     @net_queues = if queues == 0_u16 then 1_u16 else queues end
     @enable_vhost_net = vhost && !tap_ifname.empty?
   end
 
-  pub def add_serial_channel!(name: Str, socket_path: Str = "")
+  pub def add_serial_channel!(name: StrView, socket_path: StrView = "")
     @agent_channels.push!(name.to_string)
     @agent_channel_sockets.push!(socket_path.to_string)
   end
 
-  pub def add_shm_device!(path: Str, size_mib: UInt64, id: Str = "shm0")
+  pub def add_shm_device!(path: StrView, size_mib: UInt64, id: StrView = "shm0")
     @shm_devices.push!(VmShmSpec.new(id: id.to_string, path: path.to_string, size_mib: size_mib))
   end
 
@@ -252,13 +267,13 @@ impl VmConfig
     @vsock_cid = cid
   end
 
-  pub def with_display!(width: UInt32, height: UInt32, fb_shm_path: Str = "")
+  pub def with_display!(width: UInt32, height: UInt32, fb_shm_path: StrView = "")
     @fb_width = if width >= 64_u32 then width else 1280_u32 end
     @fb_height = if height >= 64_u32 then height else 720_u32 end
     @fb_shm_path = fb_shm_path.to_string
   end
 
-  pub def with_audio!(enabled: Bool = true, shm_path: Str = "")
+  pub def with_audio!(enabled: Bool = true, shm_path: StrView = "")
     @enable_audio = enabled
     @audio_shm_path = if enabled then shm_path.to_string else "".to_string end
   end
@@ -268,7 +283,7 @@ impl VmConfig
   end
 
   pub def describe_plan -> String
-    sb = StringBuf.new
+    mut sb = String.new
     total_bytes = @ram_mib * 1048576_u64
     split = memory.compute_ram_split(total_bytes)
     sb << "=== Hyperion VM Configuration ===\n"
@@ -293,7 +308,7 @@ impl VmConfig
     sb << "  Serial Channels: #{@agent_channels.size} ports (VirtioChannel)\n"
     sb << "  SHM Devices    : #{@shm_devices.size}, vsock CID=#{@vsock_cid}\n"
     sb << "  Control Proto  : HyperionCtl (hyperionctl/1.0)\n"
-    sb.freeze
+    sb
   end
 end
 
@@ -417,7 +432,9 @@ pub def clone_vm_config(
     ctl_socket_path: cfg.ctl_socket_path.to_string,
     pidfile_path: cfg.pidfile_path.to_string,
     serial_stdout: cfg.serial_stdout,
-    interactive_serial: cfg.interactive_serial
+    interactive_serial: cfg.interactive_serial,
+    enable_hyperbus: cfg.enable_hyperbus,
+    sandbox: cfg.sandbox
   )
 end
 
@@ -525,12 +542,12 @@ def hex_lower_u8(v: UInt8) -> String
   digits = "0123456789abcdef".as_bytes
   hi = ((v >> 4_u8) & 0x0F_u8).to_u64
   lo = (v & 0x0F_u8).to_u64
-  sb = StringBuf.new
+  mut sb = String.new
   if hi > 0_u64
     sb.push_byte!(digits[hi])
   end
   sb.push_byte!(digits[lo])
-  sb.freeze
+  sb
 end
 
 # ============================================================================
@@ -605,6 +622,9 @@ pub struct VirtualMachine
   last_hfb0_seq: UInt64
   uefi_booted: Bool
   last_error: String
+  exit_profiler: obs.VmExitProfiler
+  boot_ring: obs.BootRingBuffer
+  hbus_regions: Array[hbus.LiveHBusRegion]
 end
 
 impl VirtualMachine
@@ -1177,6 +1197,31 @@ impl VirtualMachine
       gi += 1_u64
     end
 
+    boot_ring = try obs.BootRingBuffer.create(65536_u64)
+    exit_profiler = obs.VmExitProfiler.create
+    hbus_regions = Array[hbus.LiveHBusRegion].new
+    if cfg.enable_hyperbus
+      hb_layout = try hbus.HBusMemfdLayout.compute(1_u64, 64_u64, 4096_u64, 4_u64, 65536_u64)
+      hb_caps = hbus.HBUS_CAP_CONTROL | hbus.HBUS_CAP_INTROSPECT | hbus.HBUS_CAP_QUIESCE
+      hb_reg = try hbus.LiveHBusRegion.create(hb_layout, hb_caps, 128_u64)
+      init_snap = hbus.TelemetrySnapshot.new(
+        seq: 0_u64,
+        session_epoch: 1_u64,
+        host_monotonic_ns: Clock.monotonic_ns.to_u64,
+        guest_uptime_ns: 0_u64,
+        cpu_pressure_avg10_ppm: 0_u32,
+        mem_pressure_avg10_ppm: 0_u32,
+        io_pressure_avg10_ppm: 0_u32,
+        active_windows: cfg.vcpus,
+        vcpu_steal_ns: 0_u64,
+        guest_free_mem_kb: cfg.ram_mib * 1024_u64,
+        quiesce_state: 0_u32,
+        vsock_fallback_active: false
+      )
+      _ = try hb_reg.publish_telemetry!(init_snap)
+      hbus_regions.push!(take hb_reg)
+    end
+
     vm_obj = VirtualMachine.new(
       config: take cfg,
       state: VmRunState::Created,
@@ -1244,10 +1289,93 @@ impl VirtualMachine
       pci_gsi_level: take gsi_levels,
       last_hfb0_seq: 0_u64,
       uefi_booted: false,
-      last_error: "".to_string
+      last_error: "".to_string,
+      exit_profiler: exit_profiler,
+      boot_ring: boot_ring,
+      hbus_regions: take hbus_regions
     )
     vm_obj.refresh_fw_cfg_bootorder!
     Ok(vm_obj)
+  end
+
+  pub def hbus_active? -> Bool
+    @hbus_regions.size > 0_u64 && @hbus_regions[0].mapped?
+  end
+
+  pub def hbus_raw_fd -> Int32
+    return -1_i32 if @hbus_regions.size == 0_u64
+    @hbus_regions[0].raw_fd
+  end
+
+  pub def hbus_layout -> Option[hbus.HBusMemfdLayout]
+    return None if @hbus_regions.size == 0_u64
+    Some(@hbus_regions[0].layout)
+  end
+
+  pub def publish_live_telemetry! -> Result[UInt64, String]
+    return Err("HyperBus is not enabled on this VM") if @hbus_regions.size == 0_u64
+    ts = hbus.TelemetrySnapshot.new(
+      seq: 0_u64,
+      session_epoch: @hbus_regions[0].layout.session_epoch,
+      host_monotonic_ns: Clock.monotonic_ns.to_u64,
+      guest_uptime_ns: @stats.exits_total,
+      cpu_pressure_avg10_ppm: 0_u32,
+      mem_pressure_avg10_ppm: 0_u32,
+      io_pressure_avg10_ppm: 0_u32,
+      active_windows: @config.vcpus,
+      vcpu_steal_ns: @exit_profiler.total_latency_ns,
+      guest_free_mem_kb: @config.ram_mib * 1024_u64,
+      quiesce_state: 0_u32,
+      vsock_fallback_active: false
+    )
+    @hbus_regions[0].publish_telemetry!(ts)
+  end
+
+  pub def capture_live_snapshot!(snap_id: StrView, out_path: StrView) -> Result[String, String]
+    vm_hash = snap.fnv1a_64(@config.vm_id.as_bytes.to_array, 0_u64)
+    mut s = snap.VmSnapshot.new_empty(snap_id, vm_hash, Clock.monotonic_ns.to_u64)
+    s.crash_consistent_ok = true
+
+    vi = 0_u64
+    while vi < @vcpus.size
+      regs = try @vcpus[vi].get_regs
+      sregs = try @vcpus[vi].get_sregs
+      mut vs = snap.VcpuSnapshotState.new_default(vi.to_u32)
+      vs.rip = regs.rip
+      vs.rsp = regs.rsp
+      vs.rbp = regs.rbp
+      vs.rax = regs.rax
+      vs.rbx = regs.rbx
+      vs.rcx = regs.rcx
+      vs.rdx = regs.rdx
+      vs.rflags = regs.rflags
+      vs.cr0 = sregs.cr0
+      vs.cr3 = sregs.cr3
+      vs.cr4 = sregs.cr4
+      vs.efer = sregs.efer
+      vs.cs_base = sregs.cs.base
+      vs.cs_selector = sregs.cs.selector
+      vs.apic_base = sregs.apic_base
+      s.add_vcpu!(vs)
+      vi += 1_u64
+    end
+
+    # Capture persistent early-boot serial ring buffer as a device state section
+    ring_str = @boot_ring.snapshot_string
+    ring_bytes = Array[UInt8].new
+    ri = 0
+    while ri < ring_str.byte_len
+      ring_bytes.push!(ring_str[ri])
+      ri += 1
+    end
+    _ = try s.devices.register!("serial-boot-ring", "obs.boot_ring", 1_u32, ring_bytes)
+
+    # Capture first 4 KiB of low RAM from live guest memory
+    low_sample = try @mem.read_bytes(0_u64, 4096_u64)
+    _ = try s.add_ram_region!(0_u32, 0_u64, low_sample, 0_u64)
+
+    written = try s.save_to_file!(out_path)
+    Ok("{\"snapshot_id\":\"#{snap_id}\",\"path\":\"#{out_path}\",\"bytes\":#{written},\"vcpus\":#{@vcpus.size}}")
   end
 
   pub def virtio_mem_span -> virtio.VirtioMemSpan
@@ -1289,7 +1417,7 @@ impl VirtualMachine
         cd_first = true
       end
     end
-    sb = StringBuf.new
+    mut sb = String.new
     # Pass 1: primary boot category
     i = 0_u64
     while i < @disk_attachments.size
@@ -1310,7 +1438,7 @@ impl VirtualMachine
       end
       i += 1_u64
     end
-    sb.freeze
+    sb
   end
 
   pub def refresh_fw_cfg_bootorder!
@@ -1320,7 +1448,7 @@ impl VirtualMachine
     end
   end
 
-  pub def boot_linux!(kernel_path: Str, cmdline: Str, initrd_path: Str = "") -> Result[boot.LinuxBootResult, String]
+  pub def boot_linux!(kernel_path: StrView, cmdline: StrView, initrd_path: StrView = "") -> Result[boot.LinuxBootResult, String]
     if @vcpus.size == 0_u64
       return Err("no vCPUs created")
     end
@@ -1336,7 +1464,7 @@ impl VirtualMachine
     Ok(res)
   end
 
-  pub def boot_iso!(iso_path: Str, cmdline: Str) -> Result[boot.LinuxBootResult, String]
+  pub def boot_iso!(iso_path: StrView, cmdline: StrView) -> Result[boot.LinuxBootResult, String]
     if @vcpus.size == 0_u64
       return Err("no vCPUs created")
     end
@@ -1351,7 +1479,7 @@ impl VirtualMachine
     Ok(res)
   end
 
-  pub def boot_uefi!(code_path: Str, vars_path: Str = "") -> Result[boot.UefiLoadResult, String]
+  pub def boot_uefi!(code_path: StrView, vars_path: StrView = "") -> Result[boot.UefiLoadResult, String]
     if @vcpus.size == 0_u64
       return Err("no vCPUs created")
     end
@@ -1750,6 +1878,9 @@ impl VirtualMachine
     return if reg_opt.none?
     reg = reg_opt.unwrap
     if reg.kind == DEV_KIND_SERIAL
+      if port == COM1_BASE_PORT
+        @boot_ring.write_byte!(b)
+      end
       @serial.io_write!(port - COM1_BASE_PORT, b)
       if @serial.irq_pending?
         _ = @vm.pulse_irq(COM1_IRQ)
@@ -2158,6 +2289,7 @@ impl VirtualMachine
     end
 
     @state = VmRunState::Running
+    t0 = Clock.monotonic_ns
     exit = try @vcpus[vcpu_idx].run!
     @stats.exits_total += 1_u64
 
@@ -2175,6 +2307,8 @@ impl VirtualMachine
             ci += 1_u32
           end
         end
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::IoIn, if dt > 0 then dt.to_u64 else 1_u64 end)
         Ok(true)
 
       when VcpuExit::IoOut(port, size, io_out_val, count)
@@ -2189,6 +2323,8 @@ impl VirtualMachine
             ci += 1_u32
           end
         end
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::IoOut, if dt > 0 then dt.to_u64 else 1_u64 end)
         keep_running = @state == VmRunState::Running
         Ok(keep_running)
 
@@ -2196,21 +2332,29 @@ impl VirtualMachine
         @stats.exits_mmio_read += 1_u64
         mmio_rval: UInt64 = handle_mmio_read!(addr, len)
         @vcpus[vcpu_idx].complete_mmio_read!(mmio_rval)
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::Mmio, if dt > 0 then dt.to_u64 else 1_u64 end)
         Ok(true)
 
       when VcpuExit::MmioWrite(addr, len, mmio_wval)
         @stats.exits_mmio_write += 1_u64
         handle_mmio_write!(addr, len, mmio_wval)
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::Mmio, if dt > 0 then dt.to_u64 else 1_u64 end)
         keep_running = @state == VmRunState::Running
         Ok(keep_running)
 
       when VcpuExit::Hlt
         @stats.exits_hlt += 1_u64
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::Halt, if dt > 0 then dt.to_u64 else 1_u64 end)
         @state = VmRunState::Halted
         Ok(false)
 
       when VcpuExit::Shutdown
         @stats.exits_shutdown += 1_u64
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::Shutdown, if dt > 0 then dt.to_u64 else 1_u64 end)
         @state = VmRunState::PowerOff
         Ok(false)
 
@@ -2263,6 +2407,7 @@ impl VirtualMachine
     end
 
     rptr = @vcpus[vcpu_idx].run_ptr
+    t0 = Clock.monotonic_ns
     reason = kvm_abi.kvm_run_exit_reason(rptr)
     @stats.exits_total += 1_u64
 
@@ -2281,6 +2426,8 @@ impl VirtualMachine
             ci += 1_u32
           end
         end
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::IoIn, if dt > 0 then dt.to_u64 else 1_u64 end)
         return 1_i32
       else
         @stats.exits_io_out += 1_u64
@@ -2295,6 +2442,8 @@ impl VirtualMachine
             ci += 1_u32
           end
         end
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::IoOut, if dt > 0 then dt.to_u64 else 1_u64 end)
         if @state == VmRunState::Running || @state == VmRunState::Paused
           return 1_i32
         else
@@ -2309,6 +2458,8 @@ impl VirtualMachine
         @stats.exits_mmio_write += 1_u64
         mmio_wval: UInt64 = kvm_abi.kvm_run_mmio_read_data(rptr)
         handle_mmio_write!(addr, len, mmio_wval)
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::Mmio, if dt > 0 then dt.to_u64 else 1_u64 end)
         if @state == VmRunState::Running || @state == VmRunState::Paused
           return 1_i32
         else
@@ -2318,13 +2469,19 @@ impl VirtualMachine
         @stats.exits_mmio_read += 1_u64
         mmio_rval: UInt64 = handle_mmio_read!(addr, len)
         kvm_abi.kvm_run_mmio_write_data(rptr, mmio_rval)
+        dt = Clock.monotonic_ns - t0
+        @exit_profiler.record_exit!(obs.VmExitReason::Mmio, if dt > 0 then dt.to_u64 else 1_u64 end)
         return 1_i32
       end
     elsif reason == KVM_EXIT_HLT
       @stats.exits_hlt += 1_u64
+      dt = Clock.monotonic_ns - t0
+      @exit_profiler.record_exit!(obs.VmExitReason::Halt, if dt > 0 then dt.to_u64 else 1_u64 end)
       return 1_i32
     elsif reason == KVM_EXIT_SHUTDOWN
       @stats.exits_shutdown += 1_u64
+      dt = Clock.monotonic_ns - t0
+      @exit_profiler.record_exit!(obs.VmExitReason::Shutdown, if dt > 0 then dt.to_u64 else 1_u64 end)
       @state = VmRunState::PowerOff
       return 0_i32
     elsif reason == KVM_EXIT_SYSTEM_EVENT
@@ -2539,7 +2696,7 @@ impl VirtualMachine
   end
 
   # Re-attaches a preserved live Hau0Shm mapping from `src_box` onto a freshly rebooted VirtualMachine.
-  pub def attach_hau0_from_reboot!(src_box: Array[hda.Hau0Shm], orig_audio_path: Str)
+  pub def attach_hau0_from_reboot!(src_box: Array[hda.Hau0Shm], orig_audio_path: StrView)
     return if src_box.size == 0_u64 || @hda_devices.size == 0_u64
     carried = src_box[0].detach_for_reboot!
     src_box.clear!
@@ -2580,7 +2737,7 @@ impl VirtualMachine
   end
 
   # Re-attaches a preserved live Hfb0Shm mapping from `src_box` onto a freshly rebooted VirtualMachine.
-  pub def attach_hfb0_from_reboot!(src_box: Array[fb_shm.Hfb0Shm], orig_shm_path: Str, prev_seq: UInt64)
+  pub def attach_hfb0_from_reboot!(src_box: Array[fb_shm.Hfb0Shm], orig_shm_path: StrView, prev_seq: UInt64)
     return if src_box.size == 0_u64
     h = src_box[0]
     transferred = fb_shm.Hfb0Shm.new(
@@ -2795,7 +2952,7 @@ impl VirtualMachine
     Ok(Unit)
   end
 
-  pub def eject_media!(device: Str, force: Bool = false) -> Result[Unit, String]
+  pub def eject_media!(device: StrView, force: Bool = false) -> Result[Unit, String]
     i = 0_u64
     while i < @config.disks.size
       if @config.disks[i].id == device || @config.disks[i].serial == device
@@ -2822,7 +2979,7 @@ impl VirtualMachine
     Err("block device '#{device}' not found")
   end
 
-  pub def insert_media!(device: Str, path: Str) -> Result[Unit, String]
+  pub def insert_media!(device: StrView, path: StrView) -> Result[Unit, String]
     if path.empty?
       return Err("media path cannot be empty")
     end
@@ -3001,7 +3158,7 @@ pub struct LongMode64SelfTestResult
   exits_total: UInt64
 end
 
-def push_com1_string_bytes!(mut code: Array[UInt8], text: Str, long_mode_64: Bool)
+def push_com1_string_bytes!(mut code: Array[UInt8], text: StrView, long_mode_64: Bool)
   # mov dx, 0x03F8
   if long_mode_64
     code.push!(0x66_u8) # operand-size prefix for 16-bit DX in 64-bit mode

@@ -434,7 +434,7 @@ impl Drop for Hfb0Shm
 end
 
 impl Hfb0Shm
-  pub def create(shm_path: Str, max_w: UInt32 = 3840_u32, max_h: UInt32 = 2160_u32) -> Result[Hfb0Shm, String]
+  pub def create(shm_path: StrView, max_w: UInt32 = 3840_u32, max_h: UInt32 = 2160_u32) -> Result[Hfb0Shm, String]
     return Err("Hfb0Shm: empty shm path") if shm_path.empty?
 
     mw = if max_w < 64_u32 then 64_u32 elsif max_w > HFB0_MAX_WIDTH then HFB0_MAX_WIDTH else max_w end
@@ -522,7 +522,7 @@ impl Hfb0Shm
   end
 
   pub def open? -> Bool = !Ffi.null?(@base) && @fd >= 0_i32
-  pub def shm_path -> Str = @path
+  pub def shm_path -> StrView = @path
   pub def current_frame_seq -> UInt64 = @frame_seq
   pub def current_width -> UInt32 = @width
   pub def current_height -> UInt32 = @height

@@ -232,16 +232,16 @@ end
 
 def slice_to_str(buf: Array[UInt8], len: UInt64) -> String
   n = if len < buf.size then len else buf.size end
-  sb = StringBuf.with_capacity(n)
+  mut sb = String.with_capacity(n)
   i = 0_u64
   while i < n
     sb.push_byte!(buf[i])
     i += 1_u64
   end
-  sb.freeze
+  sb
 end
 
-def resolve_backing_path(overlay_path: Str, backing_raw: Str) -> String
+def resolve_backing_path(overlay_path: StrView, backing_raw: StrView) -> String
   if path.absolute?(backing_raw)
     backing_raw.to_string
   else
@@ -291,7 +291,7 @@ struct ImageLayer
 end
 
 impl ImageLayer
-  def open_single(img_path: Str, read_only: Bool) -> Result[ImageLayer, String]
+  def open_single(img_path: StrView, read_only: Bool) -> Result[ImageLayer, String]
     fd = if read_only then kvm_abi.open_ro(img_path) else kvm_abi.open_rw(img_path) end
     if fd < 0_i32
       return Err("failed to open block image '#{img_path}' (rc=#{fd})")
@@ -749,7 +749,7 @@ impl BlockImage
     )
   end
 
-  pub def open(img_path: Str, read_only: Bool = false) -> Result[BlockImage, String]
+  pub def open(img_path: StrView, read_only: Bool = false) -> Result[BlockImage, String]
     return Err("block image path is empty") if img_path.empty?
 
     layers = Array[ImageLayer].new
@@ -811,11 +811,11 @@ impl BlockImage
     @virtual_size
   end
 
-  pub def format_name -> Str
+  pub def format_name -> StrView
     if @qcow2_mode then "qcow2" else "raw" end
   end
 
-  pub def path -> Str
+  pub def path -> StrView
     @path_str
   end
 

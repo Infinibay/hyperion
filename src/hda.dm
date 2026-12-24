@@ -353,7 +353,7 @@ impl Hau0Shm
     )
   end
 
-  pub def create(shm_path: Str) -> Result[Hau0Shm, String]
+  pub def create(shm_path: StrView) -> Result[Hau0Shm, String]
     return Err("Hau0Shm: empty shm path") if shm_path.empty?
 
     parent = path.dirname(shm_path)
@@ -435,7 +435,7 @@ impl Hau0Shm
     @fd >= 0_i32 && !Ffi.null?(@base)
   end
 
-  pub def shm_path -> Str = @path
+  pub def shm_path -> StrView = @path
 
   pub def playback_active? -> Bool = (@flags & HAU0_FLAG_PLAYBACK_ACTIVE) != 0_u32
   pub def capture_active? -> Bool = (@flags & HAU0_FLAG_CAPTURE_ACTIVE) != 0_u32
@@ -867,7 +867,7 @@ impl Drop for HdaController
 end
 
 impl HdaController
-  pub def create(base_gpa: UInt64 = 0xC003_0000_u64, shm_path: Str = "") -> HdaController
+  pub def create(base_gpa: UInt64 = 0xC003_0000_u64, shm_path: StrView = "") -> HdaController
     streams = Array[HdaStream].new
     streams.push!(HdaStream.create(0_u32, false)) # SD0 = Input (Capture / Mic)
     streams.push!(HdaStream.create(1_u32, true))  # SD1 = Output (Playback / Line-Out)
@@ -943,7 +943,7 @@ impl HdaController
   end
 
   pub def shm_open? -> Bool = @shm.open?
-  pub def shm_path -> Str = @shm.shm_path
+  pub def shm_path -> StrView = @shm.shm_path
   pub def playback_active? -> Bool = @shm.playback_active?
   pub def capture_active? -> Bool = @shm.capture_active?
   pub def playback_sample_rate -> UInt32 = @shm.playback_sample_rate

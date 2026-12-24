@@ -602,7 +602,7 @@ impl PciDeviceConfig
     bus: UInt8,
     dev: UInt8,
     fn_num: UInt8,
-    name: Str,
+    name: StrView,
     vendor_id: UInt16,
     device_id: UInt16,
     class_code: UInt8,
@@ -1021,7 +1021,7 @@ impl PciDeviceConfig
     bus: UInt8,
     dev: UInt8,
     fn_num: UInt8,
-    name: Str,
+    name: StrView,
     virtio_dev_id: UInt16,
     class_code: UInt8,
     subclass: UInt8,
@@ -1190,13 +1190,13 @@ end
 impl IvshmemPci
   pub def create(
     dev_slot: UInt8,
-    shm_path: Str,
+    shm_path: StrView,
     ctrl_gpa: UInt64,
     shm_gpa: UInt64,
     shm_size: UInt64,
     vsock_cid: UInt32 = 0_u32,
     irq_line: UInt8 = 11_u8,
-    id: Str = "shm0"
+    id: StrView = "shm0"
   ) -> IvshmemPci
     norm_size = next_pow2_bar_size(shm_size)
     IvshmemPci.new(
@@ -1331,7 +1331,7 @@ end
 
 impl DeviceDescriptor
   pub def create(
-    name: Str,
+    name: StrView,
     vendor_id: UInt16,
     device_id: UInt16,
     class_code: UInt8,
@@ -1394,8 +1394,8 @@ end
 
 impl PciShmDevice
   pub def create(
-    name: Str,
-    shm_path: Str,
+    name: StrView,
+    shm_path: StrView,
     shm_size: UInt64,
     vsock_cid: UInt32 = 0_u32,
     irq_line: UInt8 = 11_u8
@@ -1439,11 +1439,11 @@ end
 
 impl PciAccelDevice
   pub def shm_device(
-    shm_path: Str,
+    shm_path: StrView,
     shm_size: UInt64,
     vsock_cid: UInt32 = 0_u32,
     irq_line: UInt8 = 11_u8,
-    name: Str = "hyperion-ivshmem"
+    name: StrView = "hyperion-ivshmem"
   ) -> PciAccelDevice
     PciAccelDevice.new(
       name: name.to_string,
@@ -1464,9 +1464,9 @@ impl PciAccelDevice
   end
 
   pub def accel_device(
-    name: Str = "hyperion-accel",
+    name: StrView = "hyperion-accel",
     vram_mib: UInt64 = 256_u64,
-    shm_path: Str = "/dev/shm/hyperion/accel0",
+    shm_path: StrView = "/dev/shm/hyperion/accel0",
     vsock_cid: UInt32 = 0_u32,
     msix_vectors: UInt16 = 8_u16,
     irq_line: UInt8 = 11_u8

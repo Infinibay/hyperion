@@ -273,7 +273,7 @@ impl GuestMemory
     Ok(mem)
   end
 
-  pub def allocate_shared_ram(total_bytes: UInt64, name: Str = "hyperion-ram") -> Result[GuestMemory, String]
+  pub def allocate_shared_ram(total_bytes: UInt64, name: StrView = "hyperion-ram") -> Result[GuestMemory, String]
     if total_bytes == 0_u64 || !aligned_4k?(total_bytes)
       return Err("Shared guest RAM size must be non-zero and 4 KiB aligned")
     end
@@ -314,7 +314,7 @@ impl GuestMemory
     false
   end
 
-  pub def add_anon_slot!(gpa: UInt64, size: UInt64, hugepages: Bool = false, label: Str = "ram") -> Result[UInt32, String]
+  pub def add_anon_slot!(gpa: UInt64, size: UInt64, hugepages: Bool = false, label: StrView = "ram") -> Result[UInt32, String]
     return Err("Invalid memslot range or alignment") unless slot_valid_range?(gpa, size)
     return Err("Memslot overlaps existing GPA range") if overlaps?(gpa, size)
 
@@ -341,7 +341,7 @@ impl GuestMemory
     Ok(id)
   end
 
-  pub def add_memfd_slot!(gpa: UInt64, size: UInt64, name: Str = "hyperion-memfd", readonly: Bool = false) -> Result[UInt32, String]
+  pub def add_memfd_slot!(gpa: UInt64, size: UInt64, name: StrView = "hyperion-memfd", readonly: Bool = false) -> Result[UInt32, String]
     return Err("Invalid memslot range or alignment") unless slot_valid_range?(gpa, size)
     return Err("Memslot overlaps existing GPA range") if overlaps?(gpa, size)
 
@@ -369,7 +369,7 @@ impl GuestMemory
     Ok(id)
   end
 
-  pub def add_firmware_ro_slot!(gpa: UInt64, size: UInt64, label: Str = "uefi-code") -> Result[UInt32, String]
+  pub def add_firmware_ro_slot!(gpa: UInt64, size: UInt64, label: StrView = "uefi-code") -> Result[UInt32, String]
     return Err("Invalid firmware RO slot range or alignment") unless slot_valid_range?(gpa, size)
     return Err("Firmware RO slot overlaps existing GPA range") if overlaps?(gpa, size)
 
@@ -391,7 +391,7 @@ impl GuestMemory
     Ok(id)
   end
 
-  pub def add_firmware_rw_slot!(gpa: UInt64, size: UInt64, label: Str = "uefi-vars") -> Result[UInt32, String]
+  pub def add_firmware_rw_slot!(gpa: UInt64, size: UInt64, label: StrView = "uefi-vars") -> Result[UInt32, String]
     return Err("Invalid firmware RW slot range or alignment") unless slot_valid_range?(gpa, size)
     return Err("Firmware RW slot overlaps existing GPA range") if overlaps?(gpa, size)
 
@@ -413,7 +413,7 @@ impl GuestMemory
     Ok(id)
   end
 
-  pub def add_external_shm_slot!(gpa: UInt64, size: UInt64, shm_path: Str) -> Result[UInt32, String]
+  pub def add_external_shm_slot!(gpa: UInt64, size: UInt64, shm_path: StrView) -> Result[UInt32, String]
     res = try map_external_shm!(shm_path, gpa, size, create_if_missing: true)
     Ok(res.slot_id)
   end
@@ -422,7 +422,7 @@ impl GuestMemory
   # NEVER calls O_TRUNC or zeroes an existing file (preserves pre-initialized host SHM headers!).
   # Only when `create_if_missing` is true AND the file does not exist (-ENOENT), creates & sizes it.
   pub def map_external_shm!(
-    path: Str,
+    path: StrView,
     gpa: UInt64,
     size_bytes: UInt64,
     create_if_missing: Bool = false
@@ -492,7 +492,7 @@ impl GuestMemory
   pub def alloc_vram_slot!(
     gpa: UInt64,
     size_bytes: UInt64,
-    label: Str = "bochs-vbe-vram"
+    label: StrView = "bochs-vbe-vram"
   ) -> Result[MappedSlotResult, String]
     return Err("Invalid VRAM slot range or alignment") unless slot_valid_range?(gpa, size_bytes)
     return Err("VRAM slot overlaps existing GPA range") if overlaps?(gpa, size_bytes)
@@ -730,7 +730,7 @@ impl GuestMemory
     end
   end
 
-  pub def load_file_at!(gpa: UInt64, path: Str) -> Result[UInt64, String]
+  pub def load_file_at!(gpa: UInt64, path: StrView) -> Result[UInt64, String]
     fd = kvm_abi.open_ro(path)
     return Err("Failed to open file #{path} (rc=#{fd})") if fd < 0_i32
 

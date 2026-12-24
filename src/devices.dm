@@ -394,24 +394,24 @@ impl Serial16550
   end
 
   pub def output_string -> String
-    sb = StringBuf.new
+    mut sb = String.new
     i = 0_u64
     while i < @tx_output.size
       sb.push_byte!(@tx_output[i])
       i += 1_u64
     end
-    sb.freeze
+    sb
   end
 
   pub def flush_mirror!
     return if @mirror_line.size == 0_u64
-    sb = StringBuf.new
+    mut sb = String.new
     i = 0_u64
     while i < @mirror_line.size
       sb.push_byte!(@mirror_line[i])
       i += 1_u64
     end
-    puts sb.freeze
+    puts sb
     @mirror_line.resize!(0_u64)
   end
 
@@ -913,7 +913,7 @@ impl HyperionBootInfoPort
     @features = @features | HYPERION_FEAT_IVSHMEM
   end
 
-  pub def set_boot_blob!(text: Str)
+  pub def set_boot_blob!(text: StrView)
     @blob.resize!(0_u64)
     b = text.as_bytes
     i = 0_u64
@@ -1012,13 +1012,13 @@ impl HyperionBootInfoPort
   end
 
   pub def debug_log_string -> String
-    sb = StringBuf.new
+    mut sb = String.new
     i = 0_u64
     while i < @debug_log.size
       sb.push_byte!(@debug_log[i])
       i += 1_u64
     end
-    sb.freeze
+    sb
   end
 end
 
@@ -1181,7 +1181,7 @@ pub struct PioRegion
 end
 
 impl PioRegion
-  pub def create(name: Str, base_port: UInt16, length: UInt16, kind: UInt32, device_id: UInt32 = 0_u32) -> PioRegion
+  pub def create(name: StrView, base_port: UInt16, length: UInt16, kind: UInt32, device_id: UInt32 = 0_u32) -> PioRegion
     PioRegion.new(
       name: name.to_string,
       base_port: base_port,
@@ -1210,7 +1210,7 @@ end
 
 impl MmioRegion
   pub def create(
-    name: Str,
+    name: StrView,
     base_gpa: UInt64,
     size: UInt64,
     kind: UInt32,
@@ -1248,7 +1248,7 @@ end
 
 impl IrqRoute
   pub def create(
-    device_name: Str,
+    device_name: StrView,
     device_id: UInt32,
     gsi: UInt32,
     msix_vectors: UInt16 = 0_u16,
@@ -1275,7 +1275,7 @@ pub struct CustomMmioDevice
 end
 
 impl CustomMmioDevice
-  pub def create(device_id: UInt32, name: Str, magic: UInt32, version: UInt32) -> CustomMmioDevice
+  pub def create(device_id: UInt32, name: StrView, magic: UInt32, version: UInt32) -> CustomMmioDevice
     r = Array[UInt32].new
     r.resize!(64_u64)
     r[0] = magic
@@ -1370,7 +1370,7 @@ impl HyperionDeviceBus
   pub def irq_route_count -> UInt64 = @irq_routes.size
   pub def custom_device_count -> UInt64 = @custom_devices.size
 
-  pub def register_pio!(name: Str, base_port: UInt16, length: UInt16, kind: UInt32, device_id: UInt32 = 0_u32) -> Result[UInt64, String]
+  pub def register_pio!(name: StrView, base_port: UInt16, length: UInt16, kind: UInt32, device_id: UInt32 = 0_u32) -> Result[UInt64, String]
     if !pio_region_valid?(base_port.to_u64, length.to_u64)
       return Err("invalid PIO region for #{name}")
     end
@@ -1390,7 +1390,7 @@ impl HyperionDeviceBus
   end
 
   pub def register_mmio!(
-    name: Str,
+    name: StrView,
     base_gpa: UInt64,
     size: UInt64,
     kind: UInt32,
@@ -1418,7 +1418,7 @@ impl HyperionDeviceBus
 
   # Registers an MMIO BAR region initially disabled (awaiting guest PCI BAR assignment + MSE enable).
   pub def register_mmio_disabled(
-    name: Str,
+    name: StrView,
     size: UInt64,
     kind: UInt32,
     device_id: UInt32 = 0_u32,
@@ -1464,13 +1464,13 @@ impl HyperionDeviceBus
     false
   end
 
-  pub def register_irq_route!(device_name: Str, device_id: UInt32, gsi: UInt32, msix_vectors: UInt16 = 0_u16, pci_bdf: UInt16 = 0_u16)
+  pub def register_irq_route!(device_name: StrView, device_id: UInt32, gsi: UInt32, msix_vectors: UInt16 = 0_u16, pci_bdf: UInt16 = 0_u16)
     @irq_routes.push!(IrqRoute.create(device_name, device_id, gsi, msix_vectors, pci_bdf))
   end
 
   # Register a pluggable custom MMIO device (e.g. display / accelerator control BAR)
   pub def register_custom_mmio_device!(
-    name: Str,
+    name: StrView,
     base_gpa: UInt64,
     size: UInt64,
     magic: UInt32,

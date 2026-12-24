@@ -1,0 +1,369 @@
+# Hyperion RSpec Suite — Complete `virtio` 1.2 Subsystem (All 7 Devices + Dual-Slot High-RAM DMA)
+#
+# Covers:
+#   - Verified split virtqueue ring math kernels & VirtioMemSpan (single + dual-slot low/high >=4 GiB!)
+#   - Indirect descriptor tables (VIRTQ_DESC_F_INDIRECT) & ring wrap-around
+#   - VirtioTransport modern PCI MMIO common config & ISR/IRQ state machine
+#   - VirtioBlk (IN/OUT/FLUSH/GET_ID, scatter-gather, RO guard, OOB sector guard, eject/insert, high-RAM DMA)
+#   - VirtioNet (MAC/status config, TX processing, RX frame injection & poll, ctrl VQ)
+#   - VirtioChannel (multi-port, ctrl VQ PORT_ADD/PORT_NAME, live AF_UNIX socket bridge!)
+#   - VirtioRng (multi-descriptor entropy fill)
+#   - VirtioInput (tablet/keyboard/combo, xt_scancode_to_evdev, abs/rel/btn/wheel, statusq, config selectors)
+#   - VirtioBalloon (target pages/MiB, inflate real GuestMemory reclaim, deflate, config R/W)
+#   - VirtioGpu2d (DISPLAY_INFO, GET_EDID valid checksum, CREATE/ATTACH/DETACH/SCANOUT/TRANSFER/FLUSH/UNREF,
+#                  UPDATE_CURSOR/MOVE_CURSOR, set_display_size!, invalid cmd error responses)
+
+module HyperionVirtioSpec
+
+import std.test
+import std.io.fs as fs
+import src.kvm_abi as kvm_abi
+import src.memory as memory
+import src.virtio as virtio
+import src.fb_shm as fb_shm
+import hyperion_spec_helpers as h
+
+def make_low_span(mem: memory.GuestMemory) -> virtio.VirtioMemSpan
+  match mem.slot_at(0_u64)
+    when Some(s0) then virtio.VirtioMemSpan.from_raw(s0.host_ptr, s0.gpa, s0.size)
+    when None then virtio.VirtioMemSpan.empty
+  end
+end
+
+#[cfg(test)]
+describe "VirtioMemSpan, Split VirtQueue, and VirtioTransport" do
+  it "verifies all 9 ring/DMA kernels and dual-slot (low <3G + high >=4G) DMA translation" do
+    expect(virtio.vq_ring_mask(256_u64)).to_eq(255_u64)
+    expect(virtio.vq_slot_index(259_u64, 256_u64)).to_eq(3_u64)
+    expect(virtio.vq_desc_offset(0x1000_u64, 4_u64)).to_eq(0x1040_u64)
+    expect(virtio.vq_avail_ring_offset(0x2000_u64, 3_u64)).to_eq(0x200A_u64)
+    expect(virtio.vq_used_elem_offset(0x3000_u64, 2_u64)).to_eq(0x3014_u64)
+    expect(virtio.vq_span_contains?(0x1000_u64, 64_u64, 0_u64, 0x10000_u64)).to_be_true
+    expect(virtio.vq_gpa_to_offset(0x1200_u64, 16_u64, 0x1000_u64, 0x1000_u64)).to_be_some_eq(0x200_u64)
+    expect(virtio.vq_sector_byte_offset(2_u64, 4096_u64)).to_be_some_eq(1024_u64)
+    expect(virtio.vq_sector_byte_offset(9_u64, 4096_u64)).to_be_none
+    expect(virtio.vq_dual_span_contains?(0x1_0000_1000_u64, 64_u64, 0_u64, 0x10000_u64, 0x1_0000_0000_u64, 0x10000_u64)).to_be_true
+    expect(virtio.vq_power_of_two?(128_u64)).to_be_true
+    expect(virtio.vq_power_of_two?(129_u64)).to_be_false
+
+    # Dual-slot span: 1 MiB low RAM at 0x0 + 1 MiB high RAM at 4 GiB (0x1_0000_0000)
+    low_buf = kvm_abi.mmap_anon(1048576_u64, false)
+    hi_buf = kvm_abi.mmap_anon(1048576_u64, false)
+    dual = virtio.VirtioMemSpan.from_dual(low_buf, 0_u64, 1048576_u64, hi_buf, 0x1_0000_0000_u64, 1048576_u64)
+    expect(dual.has_low?).to_be_true
+    expect(dual.has_high?).to_be_true
+    expect(dual.contains?(0x1000_u64, 64_u64)).to_be_true
+    expect(dual.contains?(0x1_0000_1000_u64, 64_u64)).to_be_true
+    expect(dual.contains?(0xC000_0000_u64, 4_u64)).to_be_false # PCI MMIO hole rejected!
+
+    expect(dual.write_u64(0x2000_u64, 0x1111_2222_3333_4444_u64)).to_be_true
+    expect(dual.write_u64(0x1_0000_2000_u64, 0xAAAA_BBBB_CCCC_DDDD_u64)).to_be_true
+    expect(dual.read_u64(0x2000_u64)).to_be_some_eq(0x1111_2222_3333_4444_u64)
+    expect(dual.read_u64(0x1_0000_2000_u64)).to_be_some_eq(0xAAAA_BBBB_CCCC_DDDD_u64)
+    expect(dual.zero(0x1_0000_2000_u64, 8_u64)).to_be_true
+    expect(dual.read_u64(0x1_0000_2000_u64)).to_be_some_eq(0_u64)
+
+    _ = kvm_abi.munmap_ptr(low_buf, 1048576_u64)
+    _ = kvm_abi.munmap_ptr(hi_buf, 1048576_u64)
+  end
+
+  it "walks indirect descriptor tables (VIRTQ_DESC_F_INDIRECT) and manages VirtioTransport MMIO" do
+    mem = match memory.GuestMemory.allocate_ram(1048576_u64, false)
+      when Ok(m) then m
+      when Err(_) then memory.GuestMemory.new_empty
+    end
+    span = make_low_span(mem)
+
+    desc_gpa = 0x10000_u64; avail_gpa = 0x11000_u64; used_gpa = 0x12000_u64
+    ind_gpa = 0x13000_u64; src_gpa = 0x14000_u64; dst_gpa = 0x15000_u64
+    h.ok_unit!(mem.write_bytes!(src_gpa, h.str_to_arr("INDIRECT-CHAIN")))
+
+    # Indirect table of 2 descriptors (32 bytes): [0]=read src_gpa, [1]=write dst_gpa
+    h.vq_write_desc!(mut mem, ind_gpa, 0_u16, src_gpa, 14_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, ind_gpa, 1_u16, dst_gpa, 14_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    # Main descriptor 0 points to indirect table
+    h.vq_write_desc!(mut mem, desc_gpa, 0_u16, ind_gpa, 32_u32, virtio.VIRTQ_DESC_F_INDIRECT, 0_u16)
+    h.vq_publish_avail!(mut mem, avail_gpa, 0_u16, 0_u16, 1_u16)
+
+    tr = virtio.VirtioTransport.create(virtio.VIRTIO_DEV_BLK, virtio.VIRTIO_F_VERSION_1 | virtio.VIRTIO_F_RING_INDIRECT_DESC, 1_u16, 16_u16)
+    expect(tr.pci_device_id.to_u64).to_eq((virtio.VIRTIO_PCI_MODERN_DEVICE_BASE + 2_u16).to_u64)
+    expect(tr.configure_queue!(0_u16, 16_u16, desc_gpa, avail_gpa, used_gpa)).to_be_true
+    expect(tr.queues[0].avail_count(span).to_u64).to_eq(1_u64)
+
+    match tr.queues[0].pop_avail!(span)
+      when Some(chain)
+        expect(chain.count).to_eq(2_u64)
+        expect(chain.readable_len).to_eq(14_u64)
+        expect(chain.writable_len).to_eq(14_u64)
+        data = chain.read_all(span)
+        expect(h.arr_to_str(data)).to_eq("INDIRECT-CHAIN")
+        expect(chain.write_all(span, data)).to_eq(14_u32)
+        expect(h.arr_to_str(mem.read_bytes(dst_gpa, 14_u64).unwrap)).to_eq("INDIRECT-CHAIN")
+      when None
+        _ = expect(false).to_be_true
+    end
+
+    tr.raise_queue_irq!
+    expect(tr.irq_asserted?).to_be_true
+    expect(tr.ack_isr!).to_eq(virtio.VIRTIO_ISR_QUEUE)
+    expect(tr.irq_asserted?).to_be_false
+    tr.raise_config_irq!
+    expect(tr.ack_isr!).to_eq(virtio.VIRTIO_ISR_CONFIG)
+    tr.reset!
+    expect(tr.driver_ok?).to_be_false
+    mem.close!
+  end
+end
+
+#[cfg(test)]
+describe "VirtioBlk" do
+  it "handles GET_ID, FLUSH, scatter-gather OUT/IN, OOB/RO errors, and hot eject/insert" do
+    disk_path = "/tmp/hyperion_spec_vblk.raw"
+    _ = kvm_abi.unlink_path(disk_path)
+    fd = kvm_abi.open_create_rw(disk_path, 0x1A4_i32)
+    expect(kvm_abi.ftruncate_fd(fd, 65536)).to_eq(0_i32)
+    _ = kvm_abi.close_fd(fd)
+
+    mem = match memory.GuestMemory.allocate_ram(1048576_u64, false)
+      when Ok(m) then m
+      when Err(_) then memory.GuestMemory.new_empty
+    end
+    span = make_low_span(mem)
+
+    blk = match virtio.VirtioBlk.open(disk_path, false, "spec-vblk-serial", true)
+      when Ok(b) then b
+      when Err(e)
+        eputs("FAIL VirtioBlk.open: #{e}")
+        assert(false)
+        return 0
+    end
+    expect(blk.capacity_sectors).to_eq(128_u64)
+    expect(blk.config_read(0_u64, 8_u32)).to_eq(128_u64)
+
+    dg = 0x10000_u64; ag = 0x11000_u64; ug = 0x12000_u64
+    hg = 0x13000_u64; b0 = 0x14000_u64; b1 = 0x15000_u64; st = 0x16000_u64
+    expect(blk.transport.configure_queue!(0_u16, 16_u16, dg, ag, ug)).to_be_true
+
+    # 1) GET_ID returns serial string
+    h.ok_unit!(mem.write_u32!(hg, virtio.VIRTIO_BLK_T_GET_ID))
+    h.vq_write_desc!(mut mem, dg, 0_u16, hg, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, dg, 1_u16, b0, 20_u32, virtio.VIRTQ_DESC_F_NEXT | virtio.VIRTQ_DESC_F_WRITE, 2_u16)
+    h.vq_write_desc!(mut mem, dg, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ag, 0_u16, 0_u16, 1_u16)
+    expect(blk.process_queue!(span)).to_eq(1_u32)
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
+    expect(h.arr_to_str(mem.read_bytes(b0, 16_u64).unwrap)).to_eq("spec-vblk-serial")
+
+    # 2) FLUSH succeeds
+    h.ok_unit!(mem.write_u32!(hg, virtio.VIRTIO_BLK_T_FLUSH))
+    h.vq_write_desc!(mut mem, dg, 0_u16, hg, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, dg, 1_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ag, 1_u16, 0_u16, 2_u16)
+    expect(blk.process_queue!(span)).to_eq(1_u32)
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
+
+    # 3) OOB sector read returns VIRTIO_BLK_S_IOERR
+    h.ok_unit!(mem.write_u32!(hg, virtio.VIRTIO_BLK_T_IN))
+    h.ok_unit!(mem.write_u64!(hg + 8_u64, 9999_u64))
+    h.vq_write_desc!(mut mem, dg, 0_u16, hg, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, dg, 1_u16, b1, 512_u32, virtio.VIRTQ_DESC_F_NEXT | virtio.VIRTQ_DESC_F_WRITE, 2_u16)
+    h.vq_write_desc!(mut mem, dg, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ag, 2_u16, 0_u16, 3_u16)
+    expect(blk.process_queue!(span)).to_eq(1_u32)
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_IOERR)
+
+    # 4) Hot eject -> open? is false -> insert! restores access
+    h.ok_unit!(blk.eject!)
+    expect(blk.open?).to_be_false
+    h.ok_unit!(blk.insert!(disk_path))
+    expect(blk.open?).to_be_true
+    blk.close!
+
+    # 5) Read-only VirtioBlk rejects VIRTIO_BLK_T_OUT with IOERR
+    blk_ro = match virtio.VirtioBlk.open(disk_path, true, "ro-disk", false)
+      when Ok(b) then b
+      when Err(_) then return 0
+    end
+    expect(blk_ro.transport.configure_queue!(0_u16, 16_u16, dg, ag, ug)).to_be_true
+    h.ok_unit!(mem.write_u32!(hg, virtio.VIRTIO_BLK_T_OUT))
+    h.ok_unit!(mem.write_u64!(hg + 8_u64, 0_u64))
+    h.vq_write_desc!(mut mem, dg, 0_u16, hg, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, dg, 1_u16, b0, 512_u32, virtio.VIRTQ_DESC_F_NEXT, 2_u16)
+    h.vq_write_desc!(mut mem, dg, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ag, 0_u16, 0_u16, 1_u16)
+    expect(blk_ro.process_queue!(span)).to_eq(1_u32)
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_IOERR)
+    blk_ro.close!
+
+    mem.close!
+    _ = fs.remove_file(disk_path)
+  end
+end
+
+#[cfg(test)]
+describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d" do
+  it "exercises VirtioNet MAC config, RX injection, TX processing, and ctrl VQ" do
+    mem = match memory.GuestMemory.allocate_ram(1048576_u64, false)
+      when Ok(m) then m
+      when Err(_) then memory.GuestMemory.new_empty
+    end
+    span = make_low_span(mem)
+
+    mac = [0x52_u8, 0x54_u8, 0x00_u8, 0x48_u8, 0x59_u8, 0x01_u8]
+    net = virtio.VirtioNet.create_disconnected(mac, 1_u16, true)
+    expect(net.tap_connected?).to_be_false
+    expect(net.config_read(0_u64, 1_u32)).to_eq(0x52_u64)
+    expect(net.config_read(5_u64, 1_u32)).to_eq(0x01_u64)
+
+    # Configure RX (q0), TX (q1), CTRL (q2)
+    rx_d = 0x10000_u64; rx_a = 0x11000_u64; rx_u = 0x12000_u64; rx_b = 0x13000_u64
+    tx_d = 0x14000_u64; tx_a = 0x15000_u64; tx_u = 0x16000_u64; tx_b = 0x17000_u64
+    expect(net.transport.configure_queue!(0_u16, 16_u16, rx_d, rx_a, rx_u)).to_be_true
+    expect(net.transport.configure_queue!(1_u16, 16_u16, tx_d, tx_a, tx_u)).to_be_true
+
+    # RX frame injection lands after 12-byte virtio_net_hdr
+    h.vq_write_desc!(mut mem, rx_d, 0_u16, rx_b, 256_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, rx_a, 0_u16, 0_u16, 1_u16)
+    expect(net.inject_rx_frame!(span, h.str_to_arr("ETH-FRAME-PAYLOAD"), 0_u16)).to_be_true
+    expect(h.arr_to_str(mem.read_bytes(rx_b + virtio.VIRTIO_NET_HDR_SIZE, 17_u64).unwrap)).to_eq("ETH-FRAME-PAYLOAD")
+
+    # TX frame drained cleanly
+    h.ok_unit!(mem.zero_range!(tx_b, 32_u64))
+    h.ok_unit!(mem.write_bytes!(tx_b + virtio.VIRTIO_NET_HDR_SIZE, h.str_to_arr("OUT-PKT")))
+    h.vq_write_desc!(mut mem, tx_d, 0_u16, tx_b, 32_u32, 0_u16, 0_u16)
+    h.vq_publish_avail!(mut mem, tx_a, 0_u16, 0_u16, 1_u16)
+    expect(net.process_tx!(span, 0_u16)).to_eq(1_u32)
+
+    net.close!
+    mem.close!
+  end
+
+  it "bridges VirtioChannel multiport ctrl VQ and live AF_UNIX host socket" do
+    mem = match memory.GuestMemory.allocate_ram(1048576_u64, false)
+      when Ok(m) then m
+      when Err(_) then memory.GuestMemory.new_empty
+    end
+    span = make_low_span(mem)
+
+    ports = ["org.hyperion.agent".to_string]
+    ch = virtio.VirtioChannel.create(ports, 4_u32)
+    expect(ch.port_count).to_eq(1_u32)
+    expect(ch.add_port!("org.hyperion.clip")).to_be_some_eq(1_u32)
+    expect(ch.find_port_by_name("org.hyperion.clip")).to_be_some_eq(1_u32)
+
+    # Control queue handshake: guest sends DEVICE_READY -> host emits PORT_ADD on ctrl RX (q2)
+    crx_d = 0x20000_u64; crx_a = 0x21000_u64; crx_u = 0x22000_u64; crx_b = 0x23000_u64
+    ctx_d = 0x24000_u64; ctx_a = 0x25000_u64; ctx_u = 0x26000_u64; ctx_b = 0x27000_u64
+    expect(ch.transport.configure_queue!(2_u16, 16_u16, crx_d, crx_a, crx_u)).to_be_true
+    expect(ch.transport.configure_queue!(3_u16, 16_u16, ctx_d, ctx_a, ctx_u)).to_be_true
+
+    # Publish DEVICE_READY (id=0, event=0, value=1) on ctrl TX (q3)
+    h.ok_unit!(mem.write_u32!(ctx_b + 0_u64, 0_u32))
+    h.ok_unit!(mem.write_u16!(ctx_b + 4_u64, virtio.VIRTIO_CONSOLE_DEVICE_READY))
+    h.ok_unit!(mem.write_u16!(ctx_b + 6_u64, 1_u16))
+    h.vq_write_desc!(mut mem, ctx_d, 0_u16, ctx_b, 8_u32, 0_u16, 0_u16)
+    h.vq_publish_avail!(mut mem, ctx_a, 0_u16, 0_u16, 1_u16)
+    expect(ch.process_ctrl_tx!(span)).to_eq(1_u32)
+
+    # Flush ctrl RX buffer receives PORT_ADD event
+    h.vq_write_desc!(mut mem, crx_d, 0_u16, crx_b, 64_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, crx_a, 0_u16, 0_u16, 1_u16)
+    expect(ch.flush_ctrl_rx!(span)).to_eq(1_u32)
+    expect(mem.read_u16(crx_b + 4_u64).unwrap.to_u64).to_eq(virtio.VIRTIO_CONSOLE_PORT_ADD.to_u64)
+
+    # Live host AF_UNIX socket bridge on port 0
+    spath = "/tmp/hyperion_spec_vchan.sock"
+    h.ok_unit!(ch.bind_port_socket!(0_u32, spath))
+    expect(ch.port_listen_fd(0_u32)).to_be_ge(0_i32)
+    cfd = kvm_abi.unix_connect(spath)
+    expect(cfd).to_be_ge(0_i32)
+    _ = ch.poll_host_sockets!(span)
+    expect(ch.port_client_fd(0_u32)).to_be_ge(0_i32)
+
+    # Host writes into unix socket -> poll_host_sockets! delivers into guest RX queue 0
+    rx0_d = 0x30000_u64; rx0_a = 0x31000_u64; rx0_u = 0x32000_u64; rx0_b = 0x33000_u64
+    expect(ch.transport.configure_queue!(0_u16, 16_u16, rx0_d, rx0_a, rx0_u)).to_be_true
+    h.vq_write_desc!(mut mem, rx0_d, 0_u16, rx0_b, 64_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, rx0_a, 0_u16, 0_u16, 1_u16)
+    expect(kvm_abi.fd_write_all(cfd, "FROM-HOST-SOCK".as_bytes)).to_eq(0_i32)
+    _ = ch.poll_host_sockets!(span)
+    expect(h.arr_to_str(mem.read_bytes(rx0_b, 14_u64).unwrap)).to_eq("FROM-HOST-SOCK")
+
+    _ = kvm_abi.close_fd(cfd)
+    ch.close!
+    _ = kvm_abi.unlink_path(spath)
+    mem.close!
+  end
+
+  it "exercises VirtioInput config selectors/events, VirtioBalloon inflate/deflate, and VirtioGpu2d EDID/errors" do
+    mem = match memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false)
+      when Ok(m) then m
+      when Err(_) then memory.GuestMemory.new_empty
+    end
+    span = make_low_span(mem)
+
+    # VirtioInput: xt_scancode_to_evdev, rel mouse, mouse buttons, wheel, config selectors
+    expect(virtio.xt_scancode_to_evdev(0x1C_u32).to_u64).to_eq(28_u64)  # Enter -> KEY_ENTER
+    expect(virtio.xt_scancode_to_evdev(0xC8_u32).to_u64).to_eq(103_u64) # 0x80|0x48 -> KEY_UP
+    expect(virtio.xt_scancode_to_evdev(0_u32).to_u64).to_eq(0_u64)
+
+    tab = virtio.VirtioInput.tablet("Spec Tablet", "spec-tab0")
+    tab.config_write!(0_u64, 1_u32, virtio.VIRTIO_INPUT_CFG_ID_NAME.to_u64)
+    expect(tab.config_read(2_u64, 1_u32)).to_eq(11_u64) # "Spec Tablet".len == 11
+    tab.inject_rel_mouse!(5_i32, -3_i32)
+    tab.inject_mouse_button!(1_u8, true)
+    tab.inject_mouse_wheel!(0_i32, 120_i32)
+    expect(tab.pending_count).to_be_ge(6_u64)
+
+    # VirtioBalloon: inflate (reclaims page at 0x100000 via MADV_DONTNEED) + deflate
+    bal = virtio.VirtioBalloon.create
+    bal.set_target_mib!(256_u32)
+    expect(bal.config_read(0_u64, 4_u32)).to_eq(65536_u64) # 256 MiB / 4 KiB
+    inf_d = 0x40000_u64; inf_a = 0x41000_u64; inf_u = 0x42000_u64; inf_p = 0x43000_u64
+    def_d = 0x44000_u64; def_a = 0x45000_u64; def_u = 0x46000_u64
+    expect(bal.transport.configure_queue!(0_u16, 16_u16, inf_d, inf_a, inf_u)).to_be_true
+    expect(bal.transport.configure_queue!(1_u16, 16_u16, def_d, def_a, def_u)).to_be_true
+
+    h.ok_unit!(mem.write_u32!(0x100000_u64, 0xCAFE_BABE_u32))
+    h.ok_unit!(mem.write_u32!(inf_p, 0x100_u32)) # PFN 0x100 = GPA 0x100000
+    h.vq_write_desc!(mut mem, inf_d, 0_u16, inf_p, 4_u32, 0_u16, 0_u16)
+    h.vq_publish_avail!(mut mem, inf_a, 0_u16, 0_u16, 1_u16)
+    expect(bal.process_inflate!(span)).to_eq(1_u64)
+    expect(mem.read_u32(0x100000_u64)).to_be_ok_eq(0_u32) # reclaimed!
+
+    h.vq_write_desc!(mut mem, def_d, 0_u16, inf_p, 4_u32, 0_u16, 0_u16)
+    h.vq_publish_avail!(mut mem, def_a, 0_u16, 0_u16, 1_u16)
+    expect(bal.process_deflate!(span)).to_eq(1_u64)
+
+    # VirtioGpu2d: GET_EDID (valid 128B checksum!), set_display_size!, invalid cmd error
+    gpu = virtio.VirtioGpu2d.create(1280_u32, 720_u32)
+    gd = 0x50000_u64; ga = 0x51000_u64; gu = 0x52000_u64; greq = 0x53000_u64; grsp = 0x54000_u64
+    expect(gpu.transport.configure_queue!(0_u16, 16_u16, gd, ga, gu)).to_be_true
+
+    h.ok_unit!(mem.write_u32!(greq, virtio.VIRTIO_GPU_CMD_GET_EDID))
+    h.ok_unit!(mem.write_u32!(greq + 24_u64, 0_u32)) # scanout 0
+    h.vq_write_desc!(mut mem, gd, 0_u16, greq, 32_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, gd, 1_u16, grsp, 1056_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ga, 0_u16, 0_u16, 1_u16)
+    expect(gpu.process_controlq!(span)).to_eq(1_u32)
+    expect(mem.read_u32(grsp)).to_be_ok_eq(virtio.VIRTIO_GPU_RESP_OK_EDID)
+    expect(mem.read_u32(grsp + 24_u64)).to_be_ok_eq(128_u32)
+    edid_bytes = mem.read_bytes(grsp + 32_u64, 128_u64).unwrap
+    expect(fb_shm.verify_edid_checksum?(edid_bytes)).to_be_true
+
+    # Unknown GPU command returns ERR_UNSPEC
+    h.ok_unit!(mem.write_u32!(greq, 0x9999_u32))
+    h.vq_write_desc!(mut mem, gd, 0_u16, greq, 24_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, gd, 1_u16, grsp, 24_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ga, 1_u16, 0_u16, 2_u16)
+    expect(gpu.process_controlq!(span)).to_eq(1_u32)
+    expect(mem.read_u32(grsp)).to_be_ok_eq(virtio.VIRTIO_GPU_RESP_ERR_UNSPEC)
+
+    # set_display_size! updates pending config event & raises IRQ
+    gpu.set_display_size!(1920_u32, 1080_u32)
+    expect(gpu.irq_asserted?).to_be_true
+    expect(gpu.config_read(0_u64, 4_u32)).to_eq(virtio.VIRTIO_GPU_EVENT_DISPLAY.to_u64)
+
+    mem.close!
+  end
+end

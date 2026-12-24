@@ -186,7 +186,7 @@ def ascii_lower_byte(b: UInt8) -> UInt8
   end
 end
 
-def ascii_eq_ignore_case?(a: Str, b: Str) -> Bool
+def ascii_eq_ignore_case?(a: StrView, b: StrView) -> Bool
   ab = a.as_bytes
   bb = b.as_bytes
   return false if ab.size != bb.size
@@ -202,13 +202,13 @@ def slice_to_string(buf: Array[UInt8], start: UInt64, len: UInt64) -> String
   return "".to_string if len == 0_u64 || start >= buf.size
   avail = buf.size - start
   n = if len < avail then len else avail end
-  sb = StringBuf.with_capacity(n)
+  mut sb = String.with_capacity(n)
   i = 0_u64
   while i < n
     sb.push_byte!(buf[start + i])
     i += 1_u64
   end
-  sb.freeze
+  sb
 end
 
 def trim_right_spaces(buf: Array[UInt8], start: UInt64, len: UInt64) -> String
@@ -224,7 +224,7 @@ def trim_right_spaces(buf: Array[UInt8], start: UInt64, len: UInt64) -> String
 end
 
 # Normalize raw ECMA-119 identifier: strip `;1` version suffix and trailing `.`
-pub def normalize_iso_name(raw: Str) -> String
+pub def normalize_iso_name(raw: StrView) -> String
   b = raw.as_bytes
   return "".to_string if b.size == 0_u64
   # Special ISO-9660 directory identifiers: 0x00 -> ".", 0x01 -> ".."
@@ -251,16 +251,16 @@ pub def normalize_iso_name(raw: Str) -> String
     limit -= 1_u64
   end
 
-  sb = StringBuf.with_capacity(limit)
+  mut sb = String.with_capacity(limit)
   j = 0_u64
   while j < limit
     sb.push_byte!(b[j])
     j += 1_u64
   end
-  sb.freeze
+  sb
 end
 
-def split_iso_path(path: Str) -> Array[String]
+def split_iso_path(path: StrView) -> Array[String]
   out = Array[String].new
   b = path.as_bytes
   i = 0_u64
@@ -269,12 +269,12 @@ def split_iso_path(path: Str) -> Array[String]
       i += 1_u64
     end
     break if i >= b.size
-    sb = StringBuf.new
+    mut sb = String.new
     while i < b.size && b[i] != 47_u8
       sb.push_byte!(b[i])
       i += 1_u64
     end
-    seg = sb.freeze
+    seg = sb
     if seg != "." && !seg.empty?
       out.push!(take seg)
     end
@@ -319,7 +319,7 @@ struct SuspScanResult
 end
 
 def scan_susp_area(buf: Array[UInt8], start: UInt64, end_pos: UInt64) -> SuspScanResult
-  nm = StringBuf.new
+  mut nm = String.new
   has_nm = false
   ce_lba = 0_u64
   ce_off = 0_u64
@@ -365,7 +365,7 @@ def scan_susp_area(buf: Array[UInt8], start: UInt64, end_pos: UInt64) -> SuspSca
   end
 
   SuspScanResult.new(
-    nm_name: nm.freeze,
+    nm_name: nm,
     has_nm: has_nm,
     ce_lba: ce_lba,
     ce_off: ce_off,
@@ -379,7 +379,7 @@ end
 # ============================================================================
 
 impl Iso9660Image
-  pub def open(path: Str) -> Result[Iso9660Image, String]
+  pub def open(path: StrView) -> Result[Iso9660Image, String]
     fd = kvm_abi.open_ro(path)
     if fd < 0_i32
       return Err("failed to open ISO image '#{path}' (rc=#{fd})")
@@ -515,7 +515,7 @@ impl Iso9660Image
         susp_start = pos + susp_rel
         if susp_start + 4_u64 <= rec_end && iso_name != "." && iso_name != ".."
           scan = scan_susp_area(raw, susp_start, rec_end)
-          nm_sb = StringBuf.new
+          mut nm_sb = String.new
           got_nm = false
           if scan.has_nm
             nm_sb << scan.nm_name
@@ -554,7 +554,7 @@ impl Iso9660Image
             end
           end
           if got_nm
-            rr_name = nm_sb.freeze
+            rr_name = nm_sb
             if !rr_name.empty?
               best_name = take rr_name
             end
@@ -576,7 +576,7 @@ impl Iso9660Image
     Ok(entries)
   end
 
-  pub def lookup(path: Str) -> Result[IsoDirEntry, String]
+  pub def lookup(path: StrView) -> Result[IsoDirEntry, String]
     segs = split_iso_path(path)
     if segs.size == 0_u64
       return Ok(IsoDirEntry.new(
@@ -636,7 +636,7 @@ impl Iso9660Image
     Err("ISO path '#{path}' not found")
   end
 
-  pub def list_dir(path: Str) -> Result[Array[IsoDirEntry], String]
+  pub def list_dir(path: StrView) -> Result[Array[IsoDirEntry], String]
     ent = try lookup(path)
     if !ent.is_dir
       return Err("ISO path '#{path}' is not a directory")
@@ -651,7 +651,7 @@ impl Iso9660Image
     read_extent_bytes(entry.extent_lba, entry.size_bytes)
   end
 
-  pub def read_file(path: Str) -> Result[Array[UInt8], String]
+  pub def read_file(path: StrView) -> Result[Array[UInt8], String]
     ent = try lookup(path)
     read_entry_bytes(ent)
   end
@@ -695,7 +695,7 @@ impl Iso9660Image
   end
 
   pub def extract_to_guest_mem!(
-    path: Str,
+    path: StrView,
     mut mem: memory.GuestMemory,
     dst_gpa: UInt64
   ) -> Result[UInt64, String]
@@ -704,7 +704,7 @@ impl Iso9660Image
   end
 
   # Stream an ISO file directly to a host file path (in 1 MiB chunks).
-  pub def extract_to_file(path: Str, dst_path: Str) -> Result[UInt64, String]
+  pub def extract_to_file(path: StrView, dst_path: StrView) -> Result[UInt64, String]
     ent = try lookup(path)
     return Err("ISO entry '#{path}' is a directory") if ent.is_dir
     return Err("ISO image is closed") if @fd < 0_i32

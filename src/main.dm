@@ -31,14 +31,17 @@ import hda
 import boot
 import vmm
 import control
+import subsystems as subsystems
+import jailer as jailer
 
 def print_usage
   puts("Hyperion v0.2.0 — 100% Pure Demantoid Linux KVM VMM (standalone, zero custom C)")
   puts("")
   puts("Usage:")
-  puts("  hyperion run --spec <spec.json> [--ctl-sock <unix.sock>] [--pidfile <file.pid>] [--daemonize] [--serial-stdout]")
+  puts("  hyperion run --spec <spec.json> [--ctl-sock <unix.sock>] [--pidfile <file.pid>] [--daemonize] [--serial-stdout] [--sandbox]")
   puts("  hyperion probe")
   puts("  hyperion self-test")
+  puts("  hyperion img <create|info|check|resize|snapshot|rebase|compact|convert> <path> [raw|qcow2] [size_mib] [extra]")
   puts("  hyperion serve-ctl <socket_path>")
   puts("  hyperion run-linux <bzImage> [cmdline] [initrd]")
   puts("  hyperion run-iso <image.iso> [disk.raw] [cmdline]")
@@ -49,7 +52,7 @@ end
 # `probe` — Live Host Virtualization Capability Introspection
 # ============================================================================
 
-def check_path_status(path: Str) -> String
+def check_path_status(path: StrView) -> String
   if fs.exists?(path)
     "AVAILABLE (#{path})"
   else
@@ -98,7 +101,54 @@ def cmd_probe -> Int32
   puts("  OVMF SecBoot (4M) : #{check_path_status("/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd")}")
   puts("  OVMF Vars (4M)    : #{check_path_status("/usr/share/edk2/x64/OVMF_VARS.4m.fd")}")
   puts("  OVMF Debian Path  : #{check_path_status("/usr/share/OVMF/OVMF_CODE.fd")}")
+  puts("")
+  reg = subsystems.SubsystemRegistry.full_inventory
+  puts(reg.render_probe_report)
   0_i32
+end
+
+def parse_size_mib(s: StrView, fallback: UInt64) -> UInt64
+  return fallback if s.byte_len == 0
+  n = s.byte_len
+  mult = 1_u64
+  limit = n
+  last = s[n - 1]
+  if last == 77_u8 || last == 109_u8 # 'M' or 'm'
+    limit = n - 1
+  elsif last == 71_u8 || last == 103_u8 # 'G' or 'g'
+    mult = 1024_u64
+    limit = n - 1
+  end
+  return fallback if limit == 0
+  acc = 0_u64
+  i = 0
+  while i < limit
+    b = s[i]
+    return fallback if b < 48_u8 || b > 57_u8
+    acc = acc * 10_u64 + (b - 48_u8).to_u64
+    i += 1
+  end
+  if acc == 0_u64 then fallback else acc * mult end
+end
+
+def cmd_img(argv: Array[String]) -> Int32
+  if argv.size < 4_u64
+    puts("Usage: hyperion img <create|info|check|resize|snapshot|rebase|compact|convert> <path> [raw|qcow2] [size_mib|16M|1G] [extra]")
+    return 2_i32
+  end
+  op = argv[2]
+  path = argv[3]
+  fmt = if argv.size >= 5_u64 then argv[4] else "qcow2".to_string end
+  size_mib = if argv.size >= 6_u64 then parse_size_mib(argv[5], 1024_u64) else 1024_u64 end
+  extra = if argv.size >= 7_u64 then argv[6] else "".to_string end
+  match subsystems.dispatch_img_command(op, path, fmt, size_mib, extra)
+    when Ok(out)
+      puts(out)
+      0_i32
+    when Err(e)
+      eputs("hyperion img error: #{e}")
+      1_i32
+  end
 end
 
 # ============================================================================
@@ -196,13 +246,13 @@ def run_virtio_blk_dma_selftest -> Result[String, String]
     return Err("VirtIO-blk READ DMA failed (done=#{r_done}, status=#{r_status})")
   end
 
-  sb = StringBuf.new
+  mut sb = String.new
   j = 0_u64
   while j < read_back.size
     sb.push_byte!(read_back[j])
     j += 1_u64
   end
-  got = sb.freeze
+  got = sb
   if got != payload
     return Err("VirtIO-blk DMA payload mismatch: expected '#{payload}', got '#{got}'")
   end
@@ -599,6 +649,7 @@ struct RunCliOpts
   pidfile_override: String
   daemonize: Bool
   serial_stdout: Bool
+  sandbox: Bool
 end
 
 def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
@@ -607,6 +658,7 @@ def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
   pidfile = "".to_string
   daemonize = false
   serial_stdout = false
+  sandbox = false
 
   i = 2_u64
   while i < argv.size
@@ -635,6 +687,9 @@ def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
     elsif arg == "--serial-stdout"
       serial_stdout = true
       i += 1_u64
+    elsif arg == "--sandbox"
+      sandbox = true
+      i += 1_u64
     elsif !arg.starts_with?("-") && spec_path.empty?
       spec_path = arg.to_string
       i += 1_u64
@@ -651,7 +706,8 @@ def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
     ctl_sock_override: take ctl_sock,
     pidfile_override: take pidfile,
     daemonize: daemonize,
-    serial_stdout: serial_stdout
+    serial_stdout: serial_stdout,
+    sandbox: sandbox
   ))
 end
 
@@ -1262,6 +1318,27 @@ def cmd_run_spec(argv: Array[String]) -> Int32
     end
   end
 
+  if opts.sandbox
+    sb = jailer.SeccompBuilder.create(jailer.AUDIT_ARCH_X86_64, jailer.SeccompAction::KillProcess)
+    sb.add_device_profile!(jailer.DeviceCapability::KvmCore)
+    sb.add_device_profile!(jailer.DeviceCapability::VirtioBlk)
+    sb.add_device_profile!(jailer.DeviceCapability::VirtioNet)
+    sb.add_device_profile!(jailer.DeviceCapability::SerialConsole)
+    sb.add_device_profile!(jailer.DeviceCapability::TpmCrb)
+    match sb.build
+      when Ok(prog)
+        match prog.apply_live!
+          when Ok(_) then nil
+          when Err(e)
+            eputs("hyperion run --sandbox: seccomp apply failed: #{e}")
+            return 1_i32
+        end
+      when Err(e)
+        eputs("hyperion run --sandbox: seccomp build failed: #{e}")
+        return 1_i32
+    end
+  end
+
   exit_rc = run_vm_concurrent!(take vm, ctl_box)
 
   if !pid_path.empty?
@@ -1287,6 +1364,8 @@ def main -> Int32
     cmd_probe
   elsif sub == "self-test"
     cmd_self_test
+  elsif sub == "img"
+    cmd_img(argv)
   elsif sub == "serve-ctl"
     cmd_serve_ctl(argv)
   elsif sub == "run-linux"

@@ -34,13 +34,13 @@ import src.vmm as vmm
 import src.control as control
 
 def array_to_string(arr: Array[UInt8]) -> String
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0_u64
   while i < arr.size
     sb.push_byte!(arr[i])
     i += 1_u64
   end
-  sb.freeze
+  sb
 end
 
 def be_u32(buf: Array[UInt8], off: UInt64) -> UInt32

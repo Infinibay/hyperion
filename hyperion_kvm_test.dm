@@ -32,13 +32,13 @@ def ok_unit!(res: Result[Unit, String])
 end
 
 def bytes_to_str(arr: Array[UInt8]) -> String
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0_u64
   while i < arr.size
     sb.push_byte!(arr[i])
     i += 1_u64
   end
-  sb.freeze
+  sb
 end
 
 # ============================================================================

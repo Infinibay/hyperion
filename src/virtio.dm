@@ -515,16 +515,16 @@ end
 
 def bytes_to_string(data: Array[UInt8]) -> String
   return "".to_string if data.size == 0_u64
-  sb = StringBuf.with_capacity(data.size)
+  mut sb = String.with_capacity(data.size)
   i = 0_u64
   while i < data.size
     sb.push_byte!(data[i])
     i += 1_u64
   end
-  sb.freeze
+  sb
 end
 
-def str_to_byte_array(s: Str) -> Array[UInt8]
+def str_to_byte_array(s: StrView) -> Array[UInt8]
   b = s.as_bytes
   out = Array[UInt8].new
   i = 0_u64
@@ -1060,9 +1060,9 @@ end
 
 impl VirtioBlk
   pub def open(
-    path: Str,
+    path: StrView,
     read_only: Bool = false,
-    serial: Str = "hyperion-blk0",
+    serial: StrView = "hyperion-blk0",
     removable: Bool = false
   ) -> Result[VirtioBlk, String]
     img = try qcow2.BlockImage.open(path, read_only)
@@ -1092,13 +1092,13 @@ impl VirtioBlk
     ))
   end
 
-  pub def open_iso(path: Str, serial: Str = "hyperion-iso0") -> Result[VirtioBlk, String]
+  pub def open_iso(path: StrView, serial: StrView = "hyperion-iso0") -> Result[VirtioBlk, String]
     VirtioBlk.open(path, read_only: true, serial: serial, removable: true)
   end
 
   pub def open? -> Bool = @image.open? && !@ejected
   pub def is_qcow2? -> Bool = @image.is_qcow2?
-  pub def format_name -> Str = @image.format_name
+  pub def format_name -> StrView = @image.format_name
   pub def capacity_sectors -> UInt64 = @capacity_bytes / 512_u64
   pub def irq_asserted? -> Bool = @transport.irq_asserted?
 
@@ -1111,7 +1111,7 @@ impl VirtioBlk
     Ok(Unit)
   end
 
-  pub def insert!(path: Str) -> Result[Unit, String]
+  pub def insert!(path: StrView) -> Result[Unit, String]
     return Err("VirtioBlk: empty media path") if path.empty?
     new_img = try qcow2.BlockImage.open(path, @read_only)
     cap_bytes = new_img.size_bytes
@@ -1457,7 +1457,7 @@ impl VirtioNet
     )
   end
 
-  pub def open_tap(ifname: Str, mac: Array[UInt8], queue_pairs: UInt16 = 1_u16, vnet_hdr: Bool = true) -> Result[VirtioNet, String]
+  pub def open_tap(ifname: StrView, mac: Array[UInt8], queue_pairs: UInt16 = 1_u16, vnet_hdr: Bool = true) -> Result[VirtioNet, String]
     # Open raw Ethernet TAP (IFF_TAP | IFF_NO_PI, no kernel IFF_VNET_HDR).
     # Linux tun.c defaults IFF_VNET_HDR to legacy 10 bytes unless TUNSETVNETHDRSZ(12) is called,
     # which shifts VirtIO 1.2 12-byte virtio_net_hdr_v1 frames by 2 bytes on TX & RX.
@@ -1753,7 +1753,7 @@ pub struct VirtioChannelPort
 end
 
 impl VirtioChannelPort
-  pub def create(id: UInt32, name: Str) -> VirtioChannelPort
+  pub def create(id: UInt32, name: StrView) -> VirtioChannelPort
     VirtioChannelPort.new(
       id: id,
       name: name.to_string,
@@ -1899,7 +1899,7 @@ impl VirtioChannel
 
   # Binds a real non-blocking AF_UNIX listening socket (`server=on,wait=off`) for a named port
   # (e.g. guest agent or telemetry channels).
-  pub def bind_port_socket!(port_idx: UInt32, sock_path: Str) -> Result[Unit, String]
+  pub def bind_port_socket!(port_idx: UInt32, sock_path: StrView) -> Result[Unit, String]
     return Err("VirtioChannel: port_idx #{port_idx} out of range") if port_idx.to_u64 >= @ports.size
     return Err("VirtioChannel: empty socket path") if sock_path.empty?
 
@@ -2010,7 +2010,7 @@ impl VirtioChannel
     end
   end
 
-  pub def find_port_by_name(name: Str) -> UInt32?
+  pub def find_port_by_name(name: StrView) -> UInt32?
     i = 0_u64
     while i < @ports.size
       if @ports[i].name == name
@@ -2021,7 +2021,7 @@ impl VirtioChannel
     nil
   end
 
-  pub def add_port!(name: Str) -> UInt32?
+  pub def add_port!(name: StrView) -> UInt32?
     return nil if @ports.size.to_u32 >= @max_nr_ports
     pid = @ports.size.to_u32
     @ports.push!(VirtioChannelPort.create(pid, name))
@@ -2056,7 +2056,7 @@ impl VirtioChannel
     true
   end
 
-  pub def host_send_str!(port_id: UInt32, text: Str) -> Bool
+  pub def host_send_str!(port_id: UInt32, text: StrView) -> Bool
     host_send!(port_id, str_to_byte_array(text))
   end
 
@@ -2448,7 +2448,7 @@ def i32_to_u32_bits(v: Int32) -> UInt32
 end
 
 impl VirtioInput
-  pub def tablet(name: Str = "Hyperion Absolute Tablet", serial: Str = "hyperion-tab0") -> VirtioInput
+  pub def tablet(name: StrView = "Hyperion Absolute Tablet", serial: StrView = "hyperion-tab0") -> VirtioInput
     VirtioInput.new(
       transport: VirtioTransport.create(VIRTIO_DEV_INPUT, 0_u64, 2_u16, 128_u16),
       name: name.to_string,
@@ -2462,7 +2462,7 @@ impl VirtioInput
     )
   end
 
-  pub def keyboard(name: Str = "Hyperion Keyboard", serial: Str = "hyperion-kbd0") -> VirtioInput
+  pub def keyboard(name: StrView = "Hyperion Keyboard", serial: StrView = "hyperion-kbd0") -> VirtioInput
     VirtioInput.new(
       transport: VirtioTransport.create(VIRTIO_DEV_INPUT, 0_u64, 2_u16, 128_u16),
       name: name.to_string,
@@ -2476,7 +2476,7 @@ impl VirtioInput
     )
   end
 
-  pub def combo(name: Str = "Hyperion Tablet & Keyboard", serial: Str = "hyperion-in0") -> VirtioInput
+  pub def combo(name: StrView = "Hyperion Tablet & Keyboard", serial: StrView = "hyperion-in0") -> VirtioInput
     VirtioInput.new(
       transport: VirtioTransport.create(VIRTIO_DEV_INPUT, 0_u64, 2_u16, 128_u16),
       name: name.to_string,

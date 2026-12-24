@@ -1,0 +1,2679 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Hyperion — Análisis de Features, HyperBus y Debate Multi-Agente (2026–2030)</title>
+  <script>
+    try {
+      const saved = localStorage.getItem("hyperion-color-scheme");
+      document.querySelector('meta[name="color-scheme"]').content = saved || "light dark";
+    } catch (_) {}
+  </script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      &:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+      &:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
+      --bg: light-dark(#f8f9fc, #0b0e14);
+      --bg-elev: light-dark(#ffffff, #121722);
+      --bg-soft: light-dark(#f1f4f9, #181f2e);
+      --bg-code: light-dark(#eef2f7, #0e131d);
+      --border: light-dark(#dde3ee, #242e42);
+      --border-strong: light-dark(#c5cfdf, #33415c);
+      --text: light-dark(#111827, #e6edf7);
+      --text-muted: light-dark(#4b5563, #9aa8bf);
+      --text-faint: light-dark(#6b7280, #6f7f9a);
+
+      --accent: light-dark(#2563eb, #60a5fa);
+      --accent-soft: light-dark(#eff6ff, rgba(96, 165, 250, 0.14));
+      --breakthrough: light-dark(#c2410c, #fb923c);
+      --breakthrough-bg: light-dark(#fff7ed, rgba(251, 146, 60, 0.14));
+      --core: light-dark(#1d4ed8, #60a5fa);
+      --core-bg: light-dark(#eff6ff, rgba(96, 165, 250, 0.14));
+      --future: light-dark(#7c3aed, #a78bfa);
+      --future-bg: light-dark(#f5f3ff, rgba(167, 139, 250, 0.14));
+      --trap: light-dark(#be123c, #fb7185);
+      --trap-bg: light-dark(#fff1f2, rgba(251, 113, 133, 0.14));
+      --ok: light-dark(#047857, #34d399);
+      --ok-bg: light-dark(#ecfdf5, rgba(52, 211, 153, 0.14));
+      --warn: light-dark(#b45309, #fbbf24);
+      --warn-bg: light-dark(#fffbeb, rgba(251, 191, 36, 0.14));
+
+      /* Persona colors */
+      --elena: light-dark(#0369a1, #38bdf8);
+      --mateo: light-dark(#b45309, #fbbf24);
+      --sofia: light-dark(#6d28d9, #c084fc);
+      --lucas: light-dark(#047857, #34d399);
+
+      --radius: 12px;
+      --radius-sm: 8px;
+      --shadow: light-dark(0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(0, 0, 0, 0.35));
+      --shadow-md: light-dark(0 8px 24px rgba(15, 23, 42, 0.08), 0 12px 32px rgba(0, 0, 0, 0.45));
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas, monospace;
+      --sidebar-w: 268px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      padding: 0.1em 0.38em;
+      border-radius: 5px;
+    }
+
+    /* Layout Shell */
+    .app-shell {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    /* Sidebar Navigation */
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--bg-elev);
+      border-right: 1px solid var(--border);
+      padding: 20px 16px 96px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #2563eb, #7c3aed);
+      color: #fff;
+      font-weight: 800;
+      font-size: 1rem;
+      display: grid;
+      place-items: center;
+      letter-spacing: -0.02em;
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+    .brand span {
+      display: block;
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .theme-btn {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      color: var(--text);
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      font-size: 0.95rem;
+      flex-shrink: 0;
+    }
+    .theme-btn:hover { border-color: var(--border-strong); }
+
+    .nav-group-label {
+      font-size: 0.69rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-faint);
+      font-weight: 700;
+      padding: 0 8px;
+      margin-bottom: 4px;
+    }
+
+    .toc {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      scroll-target-group: auto;
+    }
+    .toc a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      border-left: 2px solid transparent;
+      transition: background 0.15s, color 0.15s;
+    }
+    .toc a:hover {
+      background: var(--bg-soft);
+      color: var(--text);
+      text-decoration: none;
+    }
+    .toc a:is(:target-current, .target-current) {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      border-left-color: var(--accent);
+    }
+    .toc .pill-count {
+      font-size: 0.7rem;
+      font-family: var(--font-mono);
+      background: var(--bg-soft);
+      color: var(--text-faint);
+      padding: 1px 6px;
+      border-radius: 99px;
+    }
+
+    .sidebar-summary {
+      margin-top: auto;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      font-size: 0.78rem;
+    }
+    .sidebar-summary strong { display: block; margin-bottom: 6px; font-size: 0.8rem; }
+    .tally-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .tally-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 4px;
+      text-align: center;
+    }
+    .tally-box b { display: block; font-size: 1rem; font-family: var(--font-mono); }
+    .tally-box span { font-size: 0.65rem; color: var(--text-muted); }
+    .tally-box.go b { color: var(--ok); }
+    .tally-box.later b { color: var(--warn); }
+    .tally-box.no b { color: var(--trap); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: var(--bg-soft); border-color: var(--border-strong); }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: transparent;
+    }
+    .btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+    .btn-block { width: 100%; }
+
+    /* Main Content */
+    .main {
+      padding: 36px clamp(20px, 4vw, 56px) 110px;
+      max-width: 1180px;
+      width: 100%;
+    }
+
+    section {
+      margin-bottom: 56px;
+      scroll-margin-top: 24px;
+    }
+    section:focus { outline: none; }
+
+    .section-eyebrow {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+    h2 {
+      margin: 0 0 10px;
+      font-size: clamp(1.45rem, 2.2vw, 1.9rem);
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }
+    h3 {
+      margin: 22px 0 10px;
+      font-size: 1.12rem;
+      letter-spacing: -0.015em;
+    }
+    .lead {
+      font-size: 1rem;
+      color: var(--text-muted);
+      max-width: 78ch;
+      margin: 0 0 22px;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: clamp(22px, 3vw, 34px);
+      box-shadow: var(--shadow);
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 4px;
+      background: linear-gradient(90deg, #2563eb, #7c3aed, #ea580c);
+    }
+    .hero-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.73rem;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 99px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge-neutral { background: var(--bg-soft); color: var(--text-muted); border-color: var(--border); }
+    .badge-breakthrough { background: var(--breakthrough-bg); color: var(--breakthrough); }
+    .badge-core { background: var(--core-bg); color: var(--core); }
+    .badge-future { background: var(--future-bg); color: var(--future); }
+    .badge-trap { background: var(--trap-bg); color: var(--trap); }
+    .badge-ok { background: var(--ok-bg); color: var(--ok); }
+    .badge-warn { background: var(--warn-bg); color: var(--warn); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 12px;
+      margin-top: 22px;
+    }
+    .kpi {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 14px 16px;
+    }
+    .kpi-val {
+      font-size: 1.55rem;
+      font-weight: 800;
+      font-family: var(--font-mono);
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+    }
+    .kpi-label {
+      font-size: 0.77rem;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+    }
+    .card h4 {
+      margin: 0 0 8px;
+      font-size: 0.96rem;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card p, .card li {
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+    .card ul { margin: 8px 0 0; padding-left: 18px; }
+    .card li { margin-bottom: 4px; }
+
+    /* Callout Thesis */
+    .thesis-banner {
+      background: linear-gradient(135deg, light-dark(#eff6ff, rgba(37, 99, 235, 0.16)), light-dark(#f5f3ff, rgba(124, 58, 237, 0.16)));
+      border: 1px solid light-dark(#bfdbfe, rgba(96, 165, 250, 0.35));
+      border-radius: var(--radius);
+      padding: 20px 24px;
+      margin: 18px 0;
+    }
+    .thesis-banner blockquote {
+      margin: 0;
+      font-size: 1.03rem;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .thesis-banner footer {
+      margin-top: 8px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    /* Filter Toolbar */
+    .toolbar {
+      position: sticky;
+      top: 10px;
+      z-index: 20;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .search-input {
+      flex: 1 1 260px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.88rem;
+      font-family: inherit;
+    }
+    .search-input:focus {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    .chip-btn {
+      padding: 5px 11px;
+      border-radius: 99px;
+      border: 1px solid var(--border);
+      background: var(--bg-soft);
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .chip-btn:hover { border-color: var(--border-strong); color: var(--text); }
+    .chip-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: #fff;
+      border-color: transparent;
+    }
+
+    /* Category Accordion */
+    .cat-block {
+      margin-bottom: 18px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .cat-block.is-empty { display: none; }
+
+    .cat-block > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 15px 18px;
+      cursor: pointer;
+      background: var(--bg-elev);
+      user-select: none;
+    }
+    .cat-block > summary::-webkit-details-marker { display: none; }
+    .cat-block > summary:hover { background: var(--bg-soft); }
+    .cat-block > summary::before {
+      content: "";
+      inline-size: 16px;
+      block-size: 16px;
+      flex-shrink: 0;
+      background-color: var(--text-muted);
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+    .cat-block[open] > summary::before { rotate: 0deg; }
+    .cat-block::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+    .cat-block:not([open])::details-content { block-size: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .cat-block > summary::before { transition: rotate 0.2s; }
+      .cat-block::details-content {
+        transition: block-size 0.26s ease-in-out, content-visibility 0.26s allow-discrete;
+      }
+    }
+
+    .cat-summary-title {
+      font-weight: 700;
+      font-size: 0.98rem;
+      color: var(--text);
+    }
+    .cat-summary-sub {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .cat-body {
+      padding: 6px 16px 18px;
+      border-top: 1px solid var(--border);
+      display: grid;
+      gap: 12px;
+    }
+
+    /* Feature Card */
+    .feat-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px 17px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      transition: border-color 0.15s;
+    }
+    .feat-card.is-hidden { display: none; }
+    .feat-card[data-decision="go"] { border-left: 4px solid var(--ok); }
+    .feat-card[data-decision="later"] { border-left: 4px solid var(--warn); }
+    .feat-card[data-decision="no"] { border-left: 4px solid var(--trap); opacity: 0.72; }
+    .feat-card.type-breakthrough {
+      background: linear-gradient(180deg, var(--breakthrough-bg) 0%, var(--bg) 52px);
+    }
+
+    .feat-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .feat-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .feat-id {
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      font-weight: 700;
+      color: var(--text-faint);
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .feat-name {
+      font-weight: 700;
+      font-size: 0.96rem;
+      color: var(--text);
+    }
+    .feat-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .feat-desc {
+      margin: 0;
+      font-size: 0.87rem;
+      color: var(--text);
+    }
+    .feat-details-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 10px;
+      font-size: 0.82rem;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .feat-details-grid b {
+      display: block;
+      font-size: 0.71rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-faint);
+      margin-bottom: 2px;
+    }
+    .feat-details-grid span { color: var(--text-muted); }
+
+    .feat-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+    }
+    .decision-group {
+      display: inline-flex;
+      gap: 4px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+    }
+    .dec-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .dec-btn:hover { background: var(--bg-soft); color: var(--text); }
+    .dec-btn.active-go { background: var(--ok); color: #fff; }
+    .dec-btn.active-later { background: var(--warn); color: #111; }
+    .dec-btn.active-no { background: var(--trap); color: #fff; }
+
+    .note-input {
+      flex: 1 1 200px;
+      max-width: 360px;
+      padding: 5px 9px;
+      font-size: 0.78rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-family: inherit;
+    }
+
+    /* Responsive Tables (Modern Web Guidance) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      box-shadow: var(--shadow);
+      container-type: inline-size;
+    }
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.85rem;
+    }
+    caption {
+      text-align: left;
+      padding: 12px 16px;
+      font-weight: 700;
+      font-size: 0.9rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-soft);
+    }
+    thead th {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+      background: var(--bg-soft);
+      text-align: left;
+      padding: 10px 14px;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+    }
+    tbody th, tbody td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    tbody th {
+      text-align: left;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--bg-elev);
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 1;
+    }
+    tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
+    tbody td { color: var(--text-muted); }
+
+    /* HyperBus SVG Diagram */
+    .diagram-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      margin: 18px 0;
+      overflow-x: auto;
+      box-shadow: var(--shadow);
+    }
+    .diagram-box svg {
+      width: 100%;
+      min-width: 720px;
+      height: auto;
+      display: block;
+    }
+
+    /* Multi-Agent Debate Arena */
+    .agents-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .agent-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      border-top: 3px solid var(--border);
+      box-shadow: var(--shadow);
+    }
+    .agent-card.elena { border-top-color: var(--elena); }
+    .agent-card.mateo { border-top-color: var(--mateo); }
+    .agent-card.sofia { border-top-color: var(--sofia); }
+    .agent-card.lucas { border-top-color: var(--lucas); }
+    .agent-name { font-weight: 800; font-size: 0.98rem; margin: 0 0 2px; }
+    .agent-role { font-size: 0.76rem; font-weight: 600; margin-bottom: 8px; }
+    .agent-card.elena .agent-role { color: var(--elena); }
+    .agent-card.mateo .agent-role { color: var(--mateo); }
+    .agent-card.sofia .agent-role { color: var(--sofia); }
+    .agent-card.lucas .agent-role { color: var(--lucas); }
+    .agent-bio { font-size: 0.81rem; color: var(--text-muted); margin: 0; }
+
+    .debate-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      padding: 9px 16px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      font-weight: 700;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--accent);
+      color: #fff;
+      border-color: transparent;
+    }
+    .debate-panel[hidden] { display: none; }
+
+    .speech {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow);
+    }
+    .speech.elena { border-left-color: var(--elena); }
+    .speech.mateo { border-left-color: var(--mateo); }
+    .speech.sofia { border-left-color: var(--sofia); }
+    .speech.lucas { border-left-color: var(--lucas); }
+    .speech-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .speech-speaker { font-weight: 800; font-size: 0.96rem; }
+    .speech p, .speech li { font-size: 0.87rem; color: var(--text-muted); }
+    .speech strong { color: var(--text); }
+    .speech ul { margin: 8px 0 0; padding-left: 18px; }
+    .speech li { margin-bottom: 5px; }
+
+    .clash-card {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+    }
+    .clash-title { font-weight: 700; font-size: 0.92rem; margin: 0 0 8px; }
+    .clash-resolution {
+      margin-top: 10px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: var(--ok-bg);
+      color: var(--text);
+      font-size: 0.83rem;
+      border-left: 3px solid var(--ok);
+    }
+
+    /* Roadmap Phases */
+    .phase-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 14px;
+    }
+    .phase-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: var(--shadow);
+    }
+    .phase-tag {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+    .phase-card h4 { margin: 0; font-size: 1rem; }
+    .phase-card ul { margin: 0; padding-left: 18px; font-size: 0.84rem; color: var(--text-muted); }
+    .phase-card li { margin-bottom: 6px; }
+
+    /* Modal Dialog */
+    dialog {
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      background: var(--bg-elev);
+      color: var(--text);
+      max-width: 760px;
+      width: min(92vw, 760px);
+      padding: 0;
+      box-shadow: var(--shadow-md);
+    }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(3px); }
+    .dlg-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .dlg-head h3 { margin: 0; font-size: 1.05rem; }
+    .dlg-body { padding: 18px 20px; }
+    .export-area {
+      width: 100%;
+      min-height: 290px;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      background: var(--bg-code);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      resize: vertical;
+    }
+    .dlg-foot {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: flex-end;
+      padding: 14px 20px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* Mobile Responsive */
+    @media (max-width: 960px) {
+      .app-shell { grid-template-columns: 1fr; }
+      .sidebar {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 18px;
+      }
+      .toc { flex-direction: row; flex-wrap: wrap; }
+      .toc a { border-left: 0; border-bottom: 2px solid transparent; }
+      .toc a:is(:target-current, .target-current) { border-bottom-color: var(--accent); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Navegación del reporte">
+      <div class="brand">
+        <div class="brand-title">
+          <div class="brand-mark" aria-hidden="true">H</div>
+          <div>
+            <h1>Hyperion VMM</h1>
+            <span>Roadmap &amp; Debate 2026–2030</span>
+          </div>
+        </div>
+        <button type="button" class="theme-btn" id="themeToggle" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema claro/oscuro">◐</button>
+      </div>
+
+      <div>
+        <div class="nav-group-label">Secciones</div>
+        <nav class="toc" id="tocNav">
+          <a href="#estado-actual">1. Estado actual v0.2.0</a>
+          <a href="#hyperbus">2. HyperBus vs virtio-serial</a>
+          <a href="#catalogo">3. Catálogo de features <span class="pill-count" id="navTotalCount">62</span></a>
+          <a href="#debate">4. Debate multi-agente</a>
+          <a href="#consenso">5. Veredicto y Top 5</a>
+          <a href="#roadmap">6. Roadmap sugerido</a>
+        </nav>
+      </div>
+
+      <div>
+        <div class="nav-group-label">Atajos por categoría</div>
+        <nav class="toc" id="catQuickNav"></nav>
+      </div>
+
+      <div class="sidebar-summary" aria-live="polite">
+        <strong>Tus decisiones de roadmap</strong>
+        <div class="tally-grid">
+          <div class="tally-box go"><b id="cntGo">0</b><span>Encaramos</span></div>
+          <div class="tally-box later"><b id="cntLater">0</b><span>Fase 2+</span></div>
+          <div class="tally-box no"><b id="cntNo">0</b><span>Descartar</span></div>
+        </div>
+        <button type="button" class="btn btn-primary btn-block" id="openExportBtn">Exportar mis decisiones</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- 1. HERO & CURRENT STATE -->
+      <section id="estado-actual" tabindex="-1">
+        <div class="hero">
+          <div class="hero-badges">
+            <span class="badge badge-ok">Hyperion v0.2.0 · 100% Pure Demantoid</span>
+            <span class="badge badge-core">Linux KVM General-Purpose VMM</span>
+            <span class="badge badge-breakthrough">62 Features Catalogados + Debate 4 Agentes</span>
+          </div>
+          <h2>¿Qué le falta a Hyperion para jugar en primera — y qué features nuevos la rompen?</h2>
+          <p class="lead">
+            Auditoría técnica del estado actual de <strong>Hyperion</strong> (<code>hyperion/</code>), catálogo interactivo de <strong>62 features</strong> frente a QEMU, Cloud Hypervisor, Firecracker, Crosvm, Hyper-V y ESXi, diseño de consenso de <strong>HyperBus</strong> (para jubilar <code>virtio-serial</code> de Red Hat en InfiniService) y transcripción completa del <strong>debate en 2 rondas</strong> entre 4 especialistas. Marcá directamente en cada ítem <em>por dónde encaramos y por dónde no</em>.
+          </p>
+
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-val">33.890</div>
+              <div class="kpi-label">Líneas de Demantoid puro (22 módulos + 2 suites)</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-val">162</div>
+              <div class="kpi-label">Funciones <code>verified total def</code> probadas formalmente</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-val">0</div>
+              <div class="kpi-label">Archivos C custom / dependencias QEMU o libvirt</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-val">62</div>
+              <div class="kpi-label">Features auditados (13 breakthroughs · 33 core · 11 futuro · 5 trampas)</div>
+            </div>
+          </div>
+        </div>
+
+        <h3>Radiografía real de Hyperion hoy (código verificado)</h3>
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge badge-ok">YA FUNCIONA</span> Base sólida construida</h4>
+            <ul>
+              <li><strong>KVM &amp; CPU x86-64:</strong> SMP en pthreads, CPU pinning (<code>sched_setaffinity</code>), Hyper-V enlightenments completos para Windows 11 (<code>synic</code>, <code>stimer</code>, <code>tlbflush</code>, <code>ipi</code>, <code>vapic</code>).</li>
+              <li><strong>Chipset &amp; Firmware:</strong> Q35 MCH + ICH9 LPC + PCIe ECAM (<code>0xE000_0000</code>) con BAR relocation y MSI-X, OVMF UEFI + Secure Boot + <code>fw_cfg</code> DMA + PFlash01 NVRAM, ACPI 6.x + SMBIOS 3.0, direct Linux bzImage &amp; ISO-9660.</li>
+              <li><strong>Storage &amp; Net:</strong> ICH9 AHCI SATA/ATAPI (eject/insert en caliente), VirtIO-Blk 1.2 + motor QCOW2 v2/v3 puro en Demantoid (backing chains, CoW, compresión RFC1951), VirtIO-Net (TAP, ≤4 colas, <code>vhost-net</code>).</li>
+              <li><strong>Display, Audio &amp; Seguridad:</strong> Bochs-VBE + VirtIO-GPU 2D (EDID/cursorq) + <code>HFB0</code> SHM double-buffered; Intel HDA + <code>HAU0</code> SHM ring; TPM 2.0 CRB integrado + puente <code>swtpm</code>; <code>VirtioVsockPci</code> + <code>IvshmemPci</code> BAR2 + <code>HyperionCtl</code> NDJSON (18 ops).</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4><span class="badge badge-trap">BRECHAS CRÍTICAS</span> Lo que hoy nos limita</h4>
+            <ul>
+              <li><strong>Sin aislamiento del VMM:</strong> corre sin <code>seccomp-bpf</code>, sin Landlock, sin jailer/namespaces y sin vIOMMU (riesgo alto para multi-tenant y agentes IA).</li>
+              <li><strong>Sin ciclo de vida avanzado:</strong> no hay snapshots de RAM+dispositivos, ni <code>vm.fork()</code>, ni live migration, ni hotplug (CPU/RAM/PCIe/disk/NIC).</li>
+              <li><strong>I/O y Hardware limitados:</strong> sin <code>io_uring</code>, sin <code>vhost-user</code> (blk/net/fs), sin VFIO passthrough (solo probe en <code>main.dm</code>), sin NVMe, sin <code>virtio-fs</code>, sin <code>virtio-mem</code>, sin USB <code>xHCI</code>, sin NUMA ni ARM64.</li>
+              <li><strong>Comunicación Host-Guest arcaica:</strong> InfiniService sigue atado a <code>VirtioChannel</code> (<code>virtio-serial</code> / drivers de Red Hat) + QGA JSON/base64 con polling, incómodo, lento y sin zero-copy ni permisos por canal.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. HYPERBUS DEEP DIVE -->
+      <section id="hyperbus" tabindex="-1">
+        <div class="section-eyebrow">Foco directo: Reemplazo de drivers Red Hat en InfiniService</div>
+        <h2>HyperBus (<code>HBus</code>): Fabric Host-Guest Nativo de 3 Planos</h2>
+        <p class="lead">
+          Hoy InfiniService usa <code>org.infinibay.agent</code> sobre <code>virtio-serial</code> (<code>vioserial</code> de Red Hat en Windows / <code>virtio_console</code> en Linux) y QGA sobre pipes JSON con polling cada 200 ms y payload base64. El panel debatió a fondo el reemplazo y llegó a una arquitectura de consenso que aprovecha el scaffolding que Hyperion <strong>ya tiene</strong> en <code>pci.dm</code> (<code>PciAccelDevice</code>) y <code>vhost.dm</code> (<code>VirtioVsockPci</code>).
+        </p>
+
+        <div class="diagram-box" role="img" aria-label="Diagrama de arquitectura de HyperBus mostrando los 3 planos en BAR2, micro-driver único en el guest y validación formal single-fetch en Hyperion">
+          <svg viewBox="0 0 920 340" xmlns="http://www.w3.org/2000/svg" font-family="ui-sans-serif, system-ui, sans-serif">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+              </marker>
+              <marker id="arr-o" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c"/>
+              </marker>
+            </defs>
+
+            <!-- Guest Box -->
+            <rect x="14" y="18" width="250" height="304" rx="12" fill="rgba(56,189,248,0.08)" stroke="#38bdf8" stroke-width="1.5"/>
+            <text x="30" y="42" font-size="13" font-weight="800" fill="currentColor">GUEST VM (Linux / Win11)</text>
+            <text x="30" y="58" font-size="10.5" fill="#94a3b8">Lógica 100% en userspace (Rust)</text>
+
+            <rect x="28" y="72" width="222" height="104" rx="8" fill="rgba(15,23,42,0.18)" stroke="#64748b" stroke-width="1"/>
+            <text x="40" y="92" font-size="11.5" font-weight="700" fill="currentColor">InfiniService / Agent</text>
+            <text x="40" y="109" font-size="10" fill="#94a3b8">• sys.exec (&lt;1ms) &amp; sys.telemetry</text>
+            <text x="40" y="124" font-size="10" fill="#94a3b8">• sec.secret_broker (zero-disk)</text>
+            <text x="40" y="139" font-size="10" fill="#94a3b8">• vdi.computer_use (UI tree/input)</text>
+            <text x="40" y="154" font-size="10" fill="#94a3b8">• io.slab_xfer (clipboard/files/mounts)</text>
+            <text x="40" y="168" font-size="10" fill="#94a3b8">• VSS / PSI / fsfreeze cooperativo</text>
+
+            <rect x="28" y="190" width="222" height="58" rx="8" fill="rgba(251,146,60,0.12)" stroke="#fb923c" stroke-width="1.4"/>
+            <text x="40" y="210" font-size="11" font-weight="700" fill="#fb923c">Micro-Driver Único (&lt;800 LOC)</text>
+            <text x="40" y="225" font-size="9.8" fill="currentColor">infinibay_bus.sys (unifica helios_shm)</text>
+            <text x="40" y="239" font-size="9.5" fill="#94a3b8">Mudo: mapea BAR2 WB + BAR4 + MSI-X</text>
+
+            <rect x="28" y="258" width="222" height="48" rx="8" fill="rgba(148,163,184,0.12)" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="1.2"/>
+            <text x="40" y="277" font-size="10.5" font-weight="700" fill="currentColor">Fallback sin driver: vhost-vsock</text>
+            <text x="40" y="293" font-size="9.5" fill="#94a3b8">Mismo protocolo binario en early-boot/SEV</text>
+
+            <!-- Shared Memory / PCIe Fabric Center -->
+            <rect x="296" y="18" width="328" height="304" rx="12" fill="rgba(167,139,250,0.08)" stroke="#a78bfa" stroke-width="1.5"/>
+            <text x="312" y="42" font-size="13" font-weight="800" fill="currentColor">PciAccelDevice — BAR2 SHM + BAR4</text>
+            <text x="312" y="58" font-size="10.5" fill="#94a3b8">Respaldado en memfd (sobrevive vm.fork &amp; live-upgrade)</text>
+
+            <rect x="312" y="72" width="296" height="66" rx="8" fill="rgba(52,211,153,0.11)" stroke="#34d399" stroke-width="1.2"/>
+            <text x="324" y="91" font-size="11.5" font-weight="700" fill="#34d399">1. Telemetry Page (4 KiB · 0 VM-Exits)</text>
+            <text x="324" y="107" font-size="9.8" fill="currentColor">CPU/RAM/PSI, IPs, sesiones, heartbeat, ventanas</text>
+            <text x="324" y="122" font-size="9.5" fill="#94a3b8">Seqlock + copia local volátil (máx 3 reintentos anti-DoS)</text>
+
+            <rect x="312" y="148" width="296" height="72" rx="8" fill="rgba(96,165,250,0.12)" stroke="#60a5fa" stroke-width="1.2"/>
+            <text x="324" y="167" font-size="11.5" font-weight="700" fill="#60a5fa">2. Control / RPC Rings (SPSC Lock-Free)</text>
+            <text x="324" y="183" font-size="9.8" fill="currentColor">Header binario fijo 32 B · créditos · capability bitmask</text>
+            <text x="324" y="198" font-size="9.5" fill="#94a3b8">BAR4 doorbells → KVM_IOEVENTFD + MSI-X adaptativo</text>
+            <text x="324" y="211" font-size="9.5" fill="#94a3b8">session_epoch + head/tail autocontenidos en memfd</text>
+
+            <rect x="312" y="230" width="296" height="76" rx="8" fill="rgba(251,191,36,0.11)" stroke="#fbbf24" stroke-width="1.2"/>
+            <text x="324" y="249" font-size="11.5" font-weight="700" fill="#fbbf24">3. Bulk Zero-Copy Slab Arena (64K–4M)</text>
+            <text x="324" y="265" font-size="9.8" fill="currentColor">Descriptores (slab_id, offset, len, flags)</text>
+            <text x="324" y="280" font-size="9.5" fill="#94a3b8">Archivos GB, clipboard multimedia, streams &amp; Helios GPU</text>
+            <text x="324" y="294" font-size="9.5" fill="#94a3b8">El VMM nunca parsea payload bulk (solo valida límites)</text>
+
+            <!-- Host Box -->
+            <rect x="656" y="18" width="250" height="304" rx="12" fill="rgba(52,211,153,0.08)" stroke="#34d399" stroke-width="1.5"/>
+            <text x="672" y="42" font-size="13" font-weight="800" fill="currentColor">HOST (Hyperion + Sidecars)</text>
+            <text x="672" y="58" font-size="10.5" fill="#94a3b8">TCB mínimo y formalmente verificado</text>
+
+            <rect x="670" y="72" width="222" height="104" rx="8" fill="rgba(192,132,252,0.14)" stroke="#c084fc" stroke-width="1.4"/>
+            <text x="682" y="92" font-size="11.5" font-weight="700" fill="#c084fc">Frontera Hyperion (Demantoid)</text>
+            <text x="682" y="109" font-size="9.8" fill="currentColor">• Copia única single-fetch anti-TOCTOU</text>
+            <text x="682" y="124" font-size="9.8" fill="currentColor">• Parser no_alloc (verified total def)</text>
+            <text x="682" y="139" font-size="9.8" fill="currentColor">• Cuotas duras + capability enforcement</text>
+            <text x="682" y="154" font-size="9.8" fill="currentColor">• seccomp-bpf + Landlock jailer</text>
+            <text x="682" y="168" font-size="9.5" fill="#94a3b8">Cero JSON, cero parsing de payloads</text>
+
+            <rect x="670" y="190" width="222" height="116" rx="8" fill="rgba(15,23,42,0.18)" stroke="#64748b" stroke-width="1"/>
+            <text x="682" y="210" font-size="11.5" font-weight="700" fill="currentColor">Servicios Externos (Fuera TCB)</text>
+            <text x="682" y="227" font-size="9.8" fill="#94a3b8">• Infinibay Control / Telemetry DB</text>
+            <text x="682" y="242" font-size="9.8" fill="#94a3b8">• Secret &amp; Identity Broker (OIDC/sign)</text>
+            <text x="682" y="257" font-size="9.8" fill="#94a3b8">• InfiniGPU / Helios GPU Remoting</text>
+            <text x="682" y="272" font-size="9.8" fill="#94a3b8">• Sidecar Red L7 (vhost-user-net)</text>
+            <text x="682" y="287" font-size="9.8" fill="#94a3b8">• Orquestador de Agentes IA</text>
+
+            <!-- Arrows -->
+            <line x1="250" y1="218" x2="310" y2="185" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-o)" marker-start="url(#arr-o)"/>
+            <line x1="250" y1="282" x2="668" y2="282" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="1.3"/>
+            <line x1="608" y1="125" x2="668" y2="125" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr)" marker-start="url(#arr)"/>
+            <line x1="608" y1="258" x2="668" y2="246" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-o)"/>
+          </svg>
+        </div>
+
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="hbus-cmp-cap">
+          <table>
+            <caption id="hbus-cmp-cap">Comparativa técnica: virtio-serial (actual) vs alternativas vs HyperBus v1</caption>
+            <thead>
+              <tr>
+                <th>Dimensión</th>
+                <th><code>virtio-serial</code> + QGA (Hoy)</th>
+                <th><code>vhost-vsock</code> plano</th>
+                <th>Hyper-V VMBus</th>
+                <th>HyperBus v1 (Consenso)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>Modelo de transporte</th>
+                <td>Pipe serie de bytes (TTY). Sin framing ni multiplexación real; head-of-line blocking.</td>
+                <td>Streams sockets (<code>AF_VSOCK</code>). Bueno para RPC, pero copia datos por virtqueues.</td>
+                <td>Ring buffers por canal + GPADL (páginas compartidas) + interrupciones sintéticas.</td>
+                <td><strong>3 planos:</strong> Telemetry Page 0-exit + SPSC RPC rings + Bulk Slab Arena zero-copy.</td>
+              </tr>
+              <tr>
+                <th>Telemetría de sistema</th>
+                <td>Polling JSON por socket (alto overhead, latencia 200ms+).</td>
+                <td>Push/RPC sobre socket (requiere syscalls y copias periódicas).</td>
+                <td>Canales KVP / Heartbeat separados.</td>
+                <td><strong>Lectura en nanosegundos y 0 VM-exits</strong> (seqlock con copia local acotada).</td>
+              </tr>
+              <tr>
+                <th>Drivers en Guest</th>
+                <td>Drivers Red Hat (<code>vioserial</code> en Win, <code>virtio_console</code> en Linux).</td>
+                <td>In-tree en Linux; <code>viovsock</code> de Red Hat en Windows.</td>
+                <td>Inbox en Windows; in-tree en Linux (complejo de replicar en KVM).</td>
+                <td><strong>1 único micro-driver mudo (&lt;800 LOC)</strong> unificado con <code>helios_shm.sys</code> + <strong>fallback automático sobre <code>vsock</code></strong>.</td>
+              </tr>
+              <tr>
+                <th>Seguridad &amp; TCB</th>
+                <td>Sin capabilities ni cuotas por canal; parsers JSON frágiles.</td>
+                <td>Aislado por CID/puerto; sin semántica de capacidades ni verificación formal.</td>
+                <td>Complejo, histórico de bugs en emulación de canales.</td>
+                <td><strong>Framing binario fijo 32 B <code>no_alloc</code></strong> probado con <code>verified total def</code> + <strong>single-fetch anti-TOCTOU</strong> + cuotas.</td>
+              </tr>
+              <tr>
+                <th>Compatibilidad con <code>vm.fork()</code> &amp; Upgrade</th>
+                <td>Conexiones se rompen o quedan desincronizadas.</td>
+                <td>CID duplicado rompe sockets al clonar.</td>
+                <td>No diseñado para forking sub-20ms.</td>
+                <td><strong><code>session_epoch</code> y rings en <code>memfd</code></strong>: sobrevive Live-Upgrade (&lt;5ms) y resetea limpio en <code>vm.fork()</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. INTERACTIVE FEATURE CATALOG -->
+      <section id="catalogo" tabindex="-1">
+        <div class="section-eyebrow">Inventario completo y seleccionable</div>
+        <h2>Catálogo de 62 Features de Hipervisores (11 Categorías)</h2>
+        <p class="lead">
+          Cada ítem explica <strong>qué hace</strong>, <strong>qué problema resuelve</strong>, qué hipervisores lo tienen hoy y notas técnicas para implementarlo en Demantoid/Hyperion. Usá los filtros para explorar y marcá <strong>Encaramos / Fase 2+ / Descartar</strong> en cada uno; tus elecciones se guardan automáticamente en el navegador.
+        </p>
+
+        <div class="toolbar" role="region" aria-label="Filtros del catálogo">
+          <div class="toolbar-row">
+            <input type="search" class="search-input" id="searchInput" placeholder="Buscar por nombre, tecnología, hipervisor o ID (ej: VFIO, fork, SEV, io_uring, HyperBus, QEMU)..." aria-label="Buscar features">
+            <button type="button" class="btn" id="expandAllBtn" aria-expanded="true">Colapsar categorías</button>
+            <button type="button" class="btn" id="resetDecisionsBtn" title="Limpiar todas tus marcas">Reiniciar marcas</button>
+          </div>
+          <div class="toolbar-row" aria-label="Filtrar por tipo">
+            <span style="font-size:0.75rem;color:var(--text-faint);font-weight:700;">Tipo:</span>
+            <button type="button" class="chip-btn" data-filter-type="all" aria-pressed="true">Todos (62)</button>
+            <button type="button" class="chip-btn" data-filter-type="breakthrough" aria-pressed="false">🔥 Nuevo / La Rompe (13)</button>
+            <button type="button" class="chip-btn" data-filter-type="core" aria-pressed="false">🧱 Paridad Core (33)</button>
+            <button type="button" class="chip-btn" data-filter-type="future" aria-pressed="false">🏛️ Enterprise / Futuro (11)</button>
+            <button type="button" class="chip-btn" data-filter-type="trap" aria-pressed="false">🚫 Trampa / Evitar (5)</button>
+          </div>
+          <div class="toolbar-row" aria-label="Filtrar por tu decisión">
+            <span style="font-size:0.75rem;color:var(--text-faint);font-weight:700;">Tu marca:</span>
+            <button type="button" class="chip-btn" data-filter-dec="all" aria-pressed="true">Cualquiera</button>
+            <button type="button" class="chip-btn" data-filter-dec="go" aria-pressed="false">✅ Encaramos</button>
+            <button type="button" class="chip-btn" data-filter-dec="later" aria-pressed="false">⏳ Fase 2+</button>
+            <button type="button" class="chip-btn" data-filter-dec="no" aria-pressed="false">❌ Descartar</button>
+            <button type="button" class="chip-btn" data-filter-dec="unset" aria-pressed="false">Sin decidir</button>
+            <span id="visibleStats" style="margin-left:auto;font-size:0.78rem;font-family:var(--font-mono);color:var(--text-faint);"></span>
+          </div>
+        </div>
+
+        <div id="catalogContainer"></div>
+      </section>
+
+      <!-- 4. MULTI-AGENT DEBATE -->
+      <section id="debate" tabindex="-1">
+        <div class="section-eyebrow">Debate en 2 Rondas (4 Subagentes Independientes)</div>
+        <h2>Arena de Debate: ¿Qué realmente "la rompe" para hoy y 2026–2030?</h2>
+        <p class="lead">
+          Cuatro agentes con perspectivas en tensión analizaron el código real de Hyperion, defendieron sus propuestas en <strong>Ronda 1</strong> y luego se cruzaron directamente en <strong>Ronda 2</strong>, detectando fallas reales de seguridad, performance y mercado hasta llegar a un consenso afilado.
+        </p>
+
+        <div class="agents-strip">
+          <article class="agent-card elena">
+            <h3 class="agent-name">Elena</h3>
+            <div class="agent-role">Arquitecta de Hipervisores &amp; KVM</div>
+            <p class="agent-bio">15 años en QEMU, Cloud Hypervisor, Firecracker y ESXi. Cuida VM-exits, data-planes de I/O, VFIO, mantenimiento de drivers WHQL y realismo operativo.</p>
+          </article>
+          <article class="agent-card mateo">
+            <h3 class="agent-name">Mateo</h3>
+            <div class="agent-role">Ingeniero de Protocolos Host-Guest</div>
+            <p class="agent-bio">Especialista en VMBus, VMCI, VirtIO y buses PCIe/SHM. Diseñador de HyperBus, telemetría 0-exit, micro-drivers y protocolos zero-copy.</p>
+          </article>
+          <article class="agent-card sofia">
+            <h3 class="agent-name">Sofía</h3>
+            <div class="agent-role">Lead de Verificación Formal &amp; Seguridad</div>
+            <p class="agent-bio">Explota la ventaja única de Demantoid (162 teoremas). Exige TCB mínimo, sandboxing, anti-TOCTOU, Confidential Computing y cero veneno legacy.</p>
+          </article>
+          <article class="agent-card lucas">
+            <h3 class="agent-name">Lucas</h3>
+            <div class="agent-role">Estratega Cloud, VDI &amp; IA 2026–2030</div>
+            <p class="agent-bio">Obsesionado con "¿por qué elegir Hyperion en 2027 sobre QEMU/Firecracker?". Empuja swarms de agentes IA, VDI scale-to-zero y DX API-first.</p>
+          </article>
+        </div>
+
+        <div class="debate-tabs" role="tablist" aria-label="Rondas del debate">
+          <button type="button" class="tab-btn" role="tab" id="tab-r1" aria-selected="false" aria-controls="panel-r1">Ronda 1 · Posturas Iniciales</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-r2" aria-selected="true" aria-controls="panel-r2">Ronda 2 · Choques y Contrapuntos</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-clashes" aria-selected="false" aria-controls="panel-clashes">5 Choques Clave Resueltos</button>
+        </div>
+
+        <!-- PANEL ROUND 1 -->
+        <div id="panel-r1" class="debate-panel" role="tabpanel" aria-labelledby="tab-r1" hidden>
+          <article class="speech elena">
+            <div class="speech-head">
+              <span class="speech-speaker">Elena — Arquitecta KVM (Ronda 1)</span>
+              <span class="badge badge-core">Foco: Rendimiento &amp; Realismo Operativo</span>
+            </div>
+            <p>Hyperion v0.2.0 tiene una base sorprendentemente limpia (~34k LOC sin C custom), pero para ser <em>general-purpose</em> de verdad faltan piezas troncales: <strong><code>io_uring</code> + multi-queue + <code>vhost-user</code></strong>, <strong>VFIO + vIOMMU</strong>, <strong><code>KVM_CAP_DIRTY_LOG_RING</code></strong>, <strong><code>virtio-mem</code></strong> y sandboxing (<code>seccomp-bpf</code>/Landlock).</p>
+            <ul>
+              <li><strong>Sus 4 apuestas que rompen el molde:</strong> (1) <strong>Hitless VMM Live-Upgrade</strong> pasando FDs de KVM/<code>memfd</code> vía <code>SCM_RIGHTS</code> para parchear Hyperion en <strong>&lt;5 ms</strong> sin migrar VMs; (2) <strong>Instant VM Fork</strong> (<code>userfaultfd</code> + CoW &lt;15 ms); (3) <strong>Fabric PCIe Zero-VM-Exit unificado</strong>; (4) <strong>Frontera de VM-escape verificada formalmente</strong> (virtqueues, GPA→HVA, MMIO/ECAM).</li>
+              <li><strong>Alerta sobre drivers en Windows 11:</strong> mantener un driver firmado EV + WHQL/HLK (con Secure Boot + HVCI) cuesta caro. Si ya mantienen <code>helios_shm.sys</code>, <strong>consoliden TODO en un único driver PCIe</strong>; nunca mantengan 2 o 3 drivers distintos.</li>
+            </ul>
+          </article>
+
+          <article class="speech mateo">
+            <div class="speech-head">
+              <span class="speech-speaker">Mateo — Protocolos Host-Guest (Ronda 1)</span>
+              <span class="badge badge-warn">Foco: Jubilar virtio-serial + QGA</span>
+            </div>
+            <p>Usar <code>virtio-serial</code> + QGA en 2026 es meter gRPC en un módem RS-232: pipe plano sin framing, head-of-line blocking y polling JSON+base64. Y <code>vsock</code> crudo sigue copiando buffers sin memoria compartida nativa.</p>
+            <ul>
+              <li><strong>Propuesta estrella — HyperBus (<code>HBus</code>):</strong> un fabric PCIe de 3 planos sobre <code>PciAccelDevice</code> (BAR2 WB cacheable): (1) <strong>Telemetry Page</strong> con seqlock a 0 VM-exits, (2) <strong>Control/RPC Rings SPSC</strong> con créditos y doorbells <code>KVM_IOEVENTFD</code> + MSI-X, (3) <strong>Bulk Slab Arena zero-copy</strong> (64 KB–4 MB). Micro-driver mudo (&lt;800 LOC) + fallback binario automático sobre <code>VirtioVsockPci</code>.</li>
+              <li><strong>Tres features que destraba:</strong> (1) Zero-Copy Clipboard/DnD + <strong>On-Demand Capability Mounts</strong> por token efímero; (2) <strong>Host-Anchored Secret &amp; Identity Broker</strong> (cero secretos en discos/cloud-init); (3) <strong>Introspección Colaborativa</strong> (PSI, VSS/fsfreeze sub-segundo, metadata de ventanas para VDI).</li>
+            </ul>
+          </article>
+
+          <article class="speech sofia">
+            <div class="speech-head">
+              <span class="speech-speaker">Sofía — Verificación Formal y Seguridad (Ronda 1)</span>
+              <span class="badge badge-future">Foco: Ventaja Injusta de Demantoid</span>
+            </div>
+            <p>QEMU es un monolito de 2M LOC en C con décadas de CVEs de VM escape. Rust (Firecracker/CHV) da <em>memory safety</em>, pero <strong>no prueba invariantes lógicos</strong> ni elimina bugs de truncamiento/TOCTOU. Los <strong>162 <code>verified total def</code></strong> de Hyperion permiten demostrar corrección matemática justo en el borde guest→VMM. Pero hoy esa joya está expuesta por correr sin <code>seccomp-bpf</code> ni Landlock.</p>
+            <ul>
+              <li><strong>Sus 4 apuestas que nadie puede copiar:</strong> (1) <strong>Perfil <code>strict-verified</code> + SEV-SNP/TDX con Attestation Combinada</strong> (hardware quote + hash criptográfico de <code>specs.lock</code>); (2) <strong>VMI sin agente + Capability Guardrails</strong> fuera del guest para frenar agentes IA con prompt injection; (3) <strong>Snapshots forenses + grabación determinista de I/O</strong>; (4) <strong>vIOMMU verificado formalmente + Device-Process Isolation</strong>.</li>
+              <li><strong>Condición draconiana para HyperBus:</strong> framing binario fijo <code>no_alloc</code> probado formalmente, cuotas por canal y copia única <em>single-fetch</em> anti-TOCTOU. Veta totalmente SLiRP/red embebida en el VMM ("suicidio de TCB").</li>
+            </ul>
+          </article>
+
+          <article class="speech lucas">
+            <div class="speech-head">
+              <span class="speech-speaker">Lucas — Estratega Cloud/VDI/IA 2026–2030 (Ronda 1)</span>
+              <span class="badge badge-ok">Foco: Posicionamiento &amp; Producto</span>
+            </div>
+            <p>Si Hyperion solo sale a tachar el checklist de QEMU, llega 15 años tarde. El mercado está partido en dos extremos rotos: Firecracker vuela pero no corre Windows ni GUI ni GPU; QEMU corre todo pero pesa 25 años de C legacy. El espacio ganador es <strong>"Full-OS (Linux + Win11 + GPU) con velocidad de proceso efímero"</strong>.</p>
+            <ul>
+              <li><strong>Sus 4 apuestas estrella:</strong> (1) <strong><code>vm.fork()</code> + Branching CoW ("Git para VMs vivas", &lt;20 ms)</strong> incluso en Windows 11 gráfico para swarms de agentes IA y VDI instantáneo; (2) <strong>GPU-Aware Suspend/Resume portable con Helios</strong> (congelar sesiones Vulkan/CUDA sin atarse al silicio como VFIO); (3) <strong>Red User-Mode Programable</strong> (egress allowlist por dominio/TLS sin iptables); (4) <strong>Control Plane Transaccional API-First</strong>.</li>
+              <li><strong>En HyperBus:</strong> pide canales de <em>Computer Use</em> (<code>exec</code> &lt;1ms, lectura directa HFB0 + árbol UI, input determinista) y <em>auto-port-forwarding</em> DX.</li>
+            </ul>
+          </article>
+        </div>
+
+        <!-- PANEL ROUND 2 -->
+        <div id="panel-r2" class="debate-panel" role="tabpanel" aria-labelledby="tab-r2">
+          <article class="speech elena">
+            <div class="speech-head">
+              <span class="speech-speaker">Elena — Contrapunto Ronda 2</span>
+              <span class="badge badge-core">Frena VMI-EPT · Alinea Fork + Live-Upgrade</span>
+            </div>
+            <ul>
+              <li><strong>Contra Sofía (VMI por EPT/CR3):</strong> interceptar CR3 o trampas EPT finas en Linux KPTI o Win11 HVCI/PatchGuard dispara tormentas de VM-exits (20–60% de penalización) y se rompe cada Patch Tuesday. Los guardrails contra agentes IA van en la <strong>frontera de capabilities</strong> (HyperBus + <code>vhost-user-fs</code> + red externa), no espiando page tables.</li>
+              <li><strong>Con Sofía contra Lucas (Red embebida):</strong> 100% veto a meter TCP/TLS/L7 dentro de Hyperion. Que viva como <strong>proceso externo vía <code>vhost-user-net</code></strong>.</li>
+              <li><strong>Concesión a Lucas (<code>vm.fork()</code> antes que Live Migration 512 GB):</strong> compro el reordenamiento. Además, <strong><code>vm.fork()</code> y Hitless VMM Live-Upgrade comparten el mismo motor de serialización sobre <code>memfd</code></strong>: dos superpoderes con un solo diseño. Alerta crítica para Win11: sin <code>ACPI VMGENID</code> + reseed de <code>virtio-rng</code> + <code>HV_X64_MSR_TIME_REF_COUNT</code>, los clones corrompen crypto y relojes en segundos.</li>
+              <li><strong>Ajuste a Mateo (Telemetry Page):</strong> un seqlock escrito por el guest permite livelock DoS si congela el bit impar; usar <em>double-buffering</em> o tope estricto de reintentos + copia <em>single-fetch</em>.</li>
+            </ul>
+          </article>
+
+          <article class="speech mateo">
+            <div class="speech-head">
+              <span class="speech-speaker">Mateo — Contrapunto Ronda 2</span>
+              <span class="badge badge-warn">Consolida HyperBus v1 con Reglas de Elena &amp; Sofía</span>
+            </div>
+            <ul>
+              <li><strong>Acepta 100% la unificación con Elena y el blindaje de Sofía:</strong> evolucionamos <code>helios_shm.sys</code> a un único micro-driver WDF (<code>infinibay_bus.sys</code>) para Helios + InfiniGPU + HyperBus, con fallback transparente sobre <code>vhost-vsock</code>. El VMM <strong>jamás parsea in-place</strong>: hace <code>volatile_copy</code> único del header 32 B a stack <code>no_alloc</code> + validador <code>verified total def</code>, y copia la Telemetry Page completa con tope de 3 reintentos.</li>
+              <li><strong>Contra Sofía (VMI vs SEV-SNP):</strong> hay una contradicción frontal: en Confidential VMs la RAM está cifrada por hardware y EPT-VMI es físicamente imposible. Y aclara que su <em>Introspección Colaborativa</em> es solo para UX/performance, nunca fuente de verdad de seguridad ante un guest hostil.</li>
+              <li><strong>Ajuste a Elena (Live-Upgrade):</strong> para no perder doorbells HyperBus en los &lt;5 ms del upgrade, el estado <code>head/tail</code>, créditos y <code>session_epoch</code> deben vivir en el mismo <code>memfd</code> transferido por <code>SCM_RIGHTS</code> con quiesce y re-registro atómico de <code>KVM_IOEVENTFD</code>.</li>
+              <li><strong>Freno a Lucas (auto-port-forwarding):</strong> exponer automáticamente cualquier <code>listen()</code> del guest es un vector grave de SSRF/exfiltración con agentes IA; solo puede ser <strong>opt-in gobernado por capabilities</strong> (allowlist de puertos/UID, loopback autenticado).</li>
+            </ul>
+          </article>
+
+          <article class="speech sofia">
+            <div class="speech-head">
+              <span class="speech-speaker">Sofía — Contrapunto Ronda 2</span>
+              <span class="badge badge-future">Bomba Criptográfica de Fork · Doble Perfil de Seguridad</span>
+            </div>
+            <ul>
+              <li><strong>Veto y salida constructiva a Lucas:</strong> veto absoluto a red user-mode dentro del VMM, pero aprueba exactamente el mismo producto en un <strong>sidecar aislado vía <code>vhost-user-net</code>/netns</strong>. Además advierte la <strong>bomba silenciosa de <code>vm.fork()</code></strong>: clonar RAM duplica el estado CSPRNG y repite nonces AEAD (AES-GCM/ChaCha20) en TLS/SSH/WireGuard. Exige protocolo post-fork obligatorio en el hipervisor: <code>ACPI VMGenID</code> + reseed síncrono de <code>virtio-rng</code> + rotación de sesiones antes de abrir egress.</li>
+              <li><strong>Auditoría al Secret Broker de Mateo:</strong> aprueba la idea siempre que el broker viva <strong>fuera del VMM</strong> y priorice <strong>delegación de firma (<em>blind signing</em>) y tokens efímeros</strong> (inyectar claves privadas crudas en RAM <code>mlock</code> igual deja que un agente con root las lea).</li>
+              <li><strong>Condiciones al Hitless Live-Upgrade de Elena:</strong> pasar FDs de KVM equivale a root sobre la VM. Exige binario destino firmado, <code>seccomp</code>/Landlock activo <em>antes</em> del handoff y deserialización de estado con schema binario <code>verified total def</code>.</li>
+              <li><strong>Honestidad sobre SEV-SNP vs VMI:</strong> reconoce que son mutuamente excluyentes por física/hardware y propone <strong>2 Perfiles Explícitos</strong>: <em>Confidential (Zero-Trust Host)</em> vs <em>Agent-Sandbox (Zero-Trust Guest)</em> con enforcement en fronteras I/O en vez de offsets frágiles de Win11.</li>
+            </ul>
+          </article>
+
+          <article class="speech lucas">
+            <div class="speech-head">
+              <span class="speech-speaker">Lucas — Contrapunto Ronda 2</span>
+              <span class="badge badge-ok">Acepta Sidecar · Compra Live-Upgrade · Cierra Posicionamiento</span>
+            </div>
+            <ul>
+              <li><strong>Concesión total a Sofía en arquitectura:</strong> "Tenés 100% razón en la arquitectura, yo tengo razón en la UX." Saca el firewall programable al sidecar <code>vhost-user-net</code>, manteniendo en la API una sola declaración <code>egress_allowlist</code> sin que el operador toque <code>iptables</code>/OVS. Posiciona <strong>Attestation Combinada (<code>specs.lock</code> + SEV-SNP)</strong> como foso comercial Fase 2 para Finanzas/Defensa/Sovereign AI.</li>
+              <li><strong>Compra inmediata a Elena:</strong> el <strong>Hitless VMM Live-Upgrade (&lt;5 ms)</strong> no es nicho — en VDI (Infinibay) y flotas 24/7 elimina el mayor dolor operativo del cloud. Cede completamente en priorizar <code>io_uring</code>, <code>vhost-user</code>, <code>virtio-mem</code> y el micro-driver único compartido con Helios.</li>
+              <li><strong>Sinergia con Mateo:</strong> el <strong>Secret Broker zero-disk + Capability Mounts efímeros sobre HyperBus</strong> cierra el círculo del producto: resuelve el 80% de las brechas reales de sandboxes de agentes IA hoy.</li>
+            </ul>
+          </article>
+        </div>
+
+        <!-- PANEL CLASHES RESOLVED -->
+        <div id="panel-clashes" class="debate-panel" role="tabpanel" aria-labelledby="tab-clashes" hidden>
+          <div class="grid-2">
+            <div class="clash-card">
+              <div class="clash-title">1. Red Programable para Agentes IA vs. TCB del Hipervisor</div>
+              <p style="font-size:0.84rem;color:var(--text-muted);margin:0;"><strong>Choque:</strong> Lucas pedía un stack TCP/TLS/allowlist embebido en Hyperion para evitar <code>iptables</code>. Sofía y Elena lo vetaron como "suicidio de TCB".</p>
+              <div class="clash-resolution"><strong>Resolución consensuada:</strong> Sidecar aislado fuera del VMM conectado por <code>vhost-user-net</code>, pero expuesto de forma declarativa (<code>egress_allowlist</code>) en <code>VmSpec</code> / <code>HyperionCtl</code>. TCB limpio + DX impecable.</div>
+            </div>
+
+            <div class="clash-card">
+              <div class="clash-title">2. Costo de Drivers Windows (WHQL/HVCI) vs. Potencia de HyperBus</div>
+              <p style="font-size:0.84rem;color:var(--text-muted);margin:0;"><strong>Choque:</strong> Mateo quería reemplazar <code>virtio-serial</code> con un bus PCIe propio; Elena advirtió el costo permanente de certificar múltiples drivers en Win11 HVCI; Sofía exigió blindaje anti-TOCTOU.</p>
+              <div class="clash-resolution"><strong>Resolución consensuada:</strong> Consolidar Helios + InfiniGPU + HyperBus en <strong>1 único micro-driver mudo (&lt;800 LOC)</strong> con fallback automático sobre <code>vhost-vsock</code>, headers 32 B <code>no_alloc</code> verificados y copia <em>single-fetch</em> obligatoria.</div>
+            </div>
+
+            <div class="clash-card">
+              <div class="clash-title">3. Seguridad Criptográfica de <code>vm.fork()</code> en Linux y Windows 11</div>
+              <p style="font-size:0.84rem;color:var(--text-muted);margin:0;"><strong>Choque:</strong> Lucas y Elena coincidieron en que <code>vm.fork()</code> &lt;15 ms es el killer feature, pero Sofía y Elena alertaron que clonar RAM repite nonces TLS/SSH/WireGuard y rompe relojes Win11.</p>
+              <div class="clash-resolution"><strong>Resolución consensuada:</strong> Protocolo post-fork obligatorio en el hipervisor: inyección de <code>ACPI VMGENID</code>, re-seed síncrono vía <code>virtio-rng</code>, ajuste de <code>HV_X64_MSR_TIME_REF_COUNT</code> y nueva <code>session_epoch</code> en HyperBus antes de habilitar red.</div>
+            </div>
+
+            <div class="clash-card">
+              <div class="clash-title">4. VMI sin Agente vs. Confidential Computing (SEV-SNP/TDX) y Win11 HVCI</div>
+              <p style="font-size:0.84rem;color:var(--text-muted);margin:0;"><strong>Choque:</strong> Elena y Mateo demostraron que EPT-VMI es físicamente incompatible con RAM cifrada SEV-SNP/TDX y se rompe en cada Patch Tuesday con HVCI/KASLR.</p>
+              <div class="clash-resolution"><strong>Resolución consensuada:</strong> Separar en <strong>2 perfiles explícitos</strong>: <em>Confidential</em> (SEV-SNP/TDX + Attestation HW+<code>specs.lock</code>) y <em>Agent-Sandbox</em> (guardrails out-of-band en fronteras I/O/HyperBus/sidecar red, sin espiar offsets internos de Win11).</div>
+            </div>
+
+            <div class="clash-card">
+              <div class="clash-title">5. Live Migration Clásica vs. <code>vm.fork()</code> + Hitless VMM Live-Upgrade</div>
+              <p style="font-size:0.84rem;color:var(--text-muted);margin:0;"><strong>Choque:</strong> Elena exigía live migration para credibilidad general-purpose; Lucas advertía no perder 1 año compitiendo con VMware por VMs "pet" de 512 GB.</p>
+              <div class="clash-resolution"><strong>Resolución consensuada:</strong> Construir primero el <strong>Motor Unificado de Estado en <code>memfd</code></strong>: desbloquea de golpe <code>vm.fork()</code> (&lt;15 ms) + <strong>Hitless VMM Live-Upgrade (&lt;5 ms)</strong> + Helios GPU Suspend, y deja el 70% de Live Migration ya hecho.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. CONSENSUS & VOTING MATRIX -->
+      <section id="consenso" tabindex="-1">
+        <div class="section-eyebrow">Síntesis ejecutiva del panel</div>
+        <h2>Veredicto Final, Posicionamiento y Votación Top 5</h2>
+
+        <div class="thesis-banner">
+          <blockquote>
+            “Hyperion es el hipervisor nativo de la era de los agentes y el VDI moderno: el único VMM general-purpose que corre SO completos (Linux, Windows 11 y GPU virtualizada) con velocidad efímera de contenedor (<code>vm.fork()</code> en &lt;15 ms), operación sin downtime (<em>Hitless Live-Upgrade</em> en &lt;5 ms), un fabric zero-copy Zero-Trust (<em>HyperBus</em>) y un TCB formalmente verificado en Demantoid.”
+          </blockquote>
+          <footer>— Tesis de posicionamiento consensuada por Elena, Mateo, Sofía y Lucas (Ronda 2)</footer>
+        </div>
+
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="vote-cap">
+          <table>
+            <caption id="vote-cap">Matriz de votación final del panel (Top 5 de cada especialista)</caption>
+            <thead>
+              <tr>
+                <th>Iniciativa / Feature</th>
+                <th>Elena (KVM)</th>
+                <th>Mateo (Bus)</th>
+                <th>Sofía (Formal)</th>
+                <th>Lucas (Futuro)</th>
+                <th>Veredicto</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>🔥 HyperBus v1 en 1 micro-driver único (+ Helios) + fallback <code>vsock</code> + framing verificado</th>
+                <td>#4 (Aprobado)</td>
+                <td><strong>#1</strong></td>
+                <td><strong>#2</strong></td>
+                <td><strong>#2</strong></td>
+                <td><span class="badge badge-ok">UNÁNIME (4/4)</span></td>
+              </tr>
+              <tr>
+                <th>🔥 Motor Unificado de Estado: <code>vm.fork()</code> CoW (&lt;15 ms, con <code>VMGENID</code>) + GPU Suspend</th>
+                <td><strong>#3</strong></td>
+                <td><strong>#3</strong></td>
+                <td><strong>#3</strong></td>
+                <td><strong>#1</strong></td>
+                <td><span class="badge badge-ok">UNÁNIME (4/4)</span></td>
+              </tr>
+              <tr>
+                <th>🧱 Sandbox (<code>seccomp-bpf</code>/Landlock) + <code>io_uring</code> mq + <code>vhost-user</code> + vIOMMU verificado</th>
+                <td><strong>#1 / #2</strong></td>
+                <td><strong>#2</strong></td>
+                <td><strong>#1</strong></td>
+                <td><strong>#3</strong></td>
+                <td><span class="badge badge-ok">UNÁNIME (4/4)</span></td>
+              </tr>
+              <tr>
+                <th>🔥 Hitless VMM Live-Upgrade (<code>memfd</code> + <code>SCM_RIGHTS</code>, &lt;5 ms) con schema verificado</th>
+                <td><strong>#3</strong></td>
+                <td>#4</td>
+                <td>#5</td>
+                <td>#4</td>
+                <td><span class="badge badge-ok">UNÁNIME (4/4)</span></td>
+              </tr>
+              <tr>
+                <th>🔥 Sidecar Red Programable L7 (<code>vhost-user-net</code>) + Secret Broker Zero-Disk (fuera del VMM)</th>
+                <td>Incluido en #1</td>
+                <td>#5</td>
+                <td>#4</td>
+                <td><strong>#2 / #3</strong></td>
+                <td><span class="badge badge-ok">CONSENSUADO (4/4)</span></td>
+              </tr>
+              <tr>
+                <th>🏛️ Perfil <code>strict-verified</code> + Attestation Combinada (<code>specs.lock</code> + SEV-SNP/TDX)</th>
+                <td>#5</td>
+                <td>Fase 2</td>
+                <td>#5</td>
+                <td>#5 (Fase 2)</td>
+                <td><span class="badge badge-future">FASE 2 ENTERPRISE</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 6. SUGGESTED PHASED ROADMAP -->
+      <section id="roadmap" tabindex="-1">
+        <div class="section-eyebrow">Hoja de ruta sugerida por el panel</div>
+        <h2>¿Por dónde encarar? Plan de 4 Fases sin Dispersarse</h2>
+        <p class="lead">
+          Ordenado para desbloquear dependencias técnicas en cadena (por ejemplo, construir <code>memfd</code> + <code>vhost-user</code> primero para que <code>vm.fork()</code>, Live-Upgrade y la red programable salgan casi "gratis" encima).
+        </p>
+
+        <div class="phase-grid">
+          <article class="phase-card">
+            <span class="phase-tag">Fase 0 · Cimientos &amp; Blindaje</span>
+            <h4>TCB Duro + Motor I/O Serio</h4>
+            <ul>
+              <li><strong>Jailer nativo:</strong> <code>seccomp-bpf</code> autogenerado por dispositivos + Landlock + privilege drop.</li>
+              <li><strong>Data-plane moderno:</strong> <code>io_uring</code> async + VirtIO-Blk multi-queue + <code>vhost-user</code> (blk/net/fs).</li>
+              <li><strong>RAM en <code>memfd</code> por defecto</strong> + <code>KVM_CAP_DIRTY_LOG_RING</code> (prepara Fase 1).</li>
+              <li><strong>Verificación formal:</strong> cerrar cobertura <code>verified total def</code> en parser de virtqueues, MMIO/ECAM y GPA→HVA.</li>
+            </ul>
+          </article>
+
+          <article class="phase-card">
+            <span class="phase-tag">Fase 1 · Los Diferenciales</span>
+            <h4>HyperBus v1 + Fork + Live-Upgrade</h4>
+            <ul>
+              <li><strong>HyperBus v1:</strong> framing binario 32 B <code>no_alloc</code> + single-fetch verificado. Arranca sobre <code>vhost-vsock</code> y luego activa BAR2/BAR4 en el micro-driver único con <code>helios_shm.sys</code>.</li>
+              <li><strong>Canales v1:</strong> Telemetry Page 0-exit, <code>sys.exec</code> &lt;1ms, <code>io.slab_xfer</code>, <code>vdi.computer_use</code>, VSS/PSI.</li>
+              <li><strong>Motor Unificado de Estado:</strong> <code>vm.fork()</code> CoW (&lt;15 ms) con <code>ACPI VMGENID</code> + reseed RNG + <strong>Hitless VMM Live-Upgrade (&lt;5 ms)</strong>.</li>
+            </ul>
+          </article>
+
+          <article class="phase-card">
+            <span class="phase-tag">Fase 2 · Zero-Trust &amp; Hardware</span>
+            <h4>Sidecars Seguros + VFIO + Helios Suspend</h4>
+            <ul>
+              <li><strong>Sidecar Red Programable L7</strong> vía <code>vhost-user-net</code> (allowlist dominio/TLS + auditoría para agentes IA).</li>
+              <li><strong>Secret &amp; Identity Broker</strong> (blind signing / OIDC efímero) + <strong>On-Demand Capability Mounts</strong>.</li>
+              <li><strong>GPU-Aware Suspend/Resume</strong> integrado con Helios + <code>HFB0</code>.</li>
+              <li><strong>Hardware Pro:</strong> VFIO PCIe passthrough + <code>virtio-iommu</code> verificado + <code>virtio-mem</code> + PCIe hotplug + USB <code>xHCI</code>.</li>
+            </ul>
+          </article>
+
+          <article class="phase-card">
+            <span class="phase-tag">Fase 3 · Escala Enterprise &amp; Soberanía</span>
+            <h4>Confidential VMs, Multi-Arch y Flota</h4>
+            <ul>
+              <li><strong>Confidential VMs:</strong> AMD SEV-SNP / Intel TDX + <code>guest_memfd</code> + <strong>Attestation Combinada (HW + <code>specs.lock</code>)</strong>.</li>
+              <li><strong>Live Migration entre hosts</strong> (aprovechando el motor de estado de Fase 1 + CPU models migratables).</li>
+              <li><strong>Multi-Arch &amp; Escala:</strong> ARM64 (<code>aarch64</code>), NUMA (<code>SRAT</code>/<code>SLIT</code>), <code>libhyperion</code> embebible, OCI/Kata shim y grabación determinista forense.</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Export Decisions Dialog -->
+  <dialog id="exportDialog" aria-labelledby="exportDlgTitle">
+    <div class="dlg-head">
+      <h3 id="exportDlgTitle">Tus decisiones de Roadmap para Hyperion</h3>
+      <button type="button" class="btn" id="closeExportBtn" aria-label="Cerrar">✕</button>
+    </div>
+    <div class="dlg-body">
+      <p style="margin:0 0 10px;font-size:0.85rem;color:var(--text-muted);">
+        Copiá este resumen (o descargalo) y pegámelo en el chat para que empecemos a diseñar o implementar exactamente lo que elegiste.
+      </p>
+      <textarea class="export-area" id="exportOutput" readonly aria-label="Resumen exportado en Markdown"></textarea>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn" id="toggleExportFmtBtn">Cambiar a JSON</button>
+      <button type="button" class="btn" id="downloadExportBtn">Descargar archivo</button>
+      <button type="button" class="btn btn-primary" id="copyExportBtn">Copiar al portapapeles</button>
+    </div>
+  </dialog>
+
+  <script>
+    const CATEGORIES = [
+      {
+        id: "cat-bus",
+        icon: "⚡",
+        title: "1. Fabric Host-Guest Nativo: HyperBus (reemplazo de virtio-serial)",
+        subtitle: "Solución directa al dolor de InfiniService y drivers de Red Hat",
+        items: [
+          {
+            id: "BUS-01",
+            name: "HyperBus (HBus) Core — Fabric PCIe de 3 Planos + Fallback vsock",
+            type: "breakthrough",
+            effort: "Medio-Alto",
+            impact: "Crítico",
+            refs: "NUEVO (supera VMBus, VMCI y virtio-serial)",
+            what: "Reemplaza virtio-serial y QGA por un dispositivo PCIe sobre PciAccelDevice (BAR2 WB cacheable + BAR4 doorbells KVM_IOEVENTFD + MSI-X) con 3 planos: Telemetry Page 4 KB (0 VM-exits), Control/RPC Rings SPSC lock-free con créditos/capabilities y Bulk Zero-Copy Slab Arena. Un solo micro-driver mudo (<800 LOC, unificado con helios_shm.sys) + fallback binario automático sobre vhost-vsock.",
+            why: "Elimina la incomodidad de los drivers Red Hat (vioserial), el polling JSON/base64 de QGA y los VM-exits innecesarios. Resuelve telemetría, exec, archivos y control en una sola primitiva.",
+            hyperion: "Reutiliza pci.dm (PciAccelDevice) y vhost.dm (VirtioVsockPci). Header fijo 32 B no_alloc probado con verified total def + copia única single-fetch anti-TOCTOU. Estado en memfd para sobrevivir vm.fork() y Live-Upgrade."
+          },
+          {
+            id: "BUS-02",
+            name: "Host-Anchored Secret & Identity Broker (Zero-Disk Credentials)",
+            type: "breakthrough",
+            effort: "Medio",
+            impact: "Muy Alto",
+            refs: "NUEVO (evoluciona AWS Nitro / SPIFFE en VMM)",
+            what: "Broker de identidad y secretos que corre fuera del VMM y se expone por un canal autenticado de HyperBus: emite tokens OIDC efímeros, certificados mTLS y delegación de firma (blind signing SSH/GPG/API) sin guardar jamás claves privadas en discos virtuales, variables de entorno ni ISOs de cloud-init.",
+            why: "Hoy el 80% de las fugas en sandboxes de agentes IA y VMs dev provienen de credenciales persistidas en disco o env vars que un proceso comprometido puede exfiltrar.",
+            hyperion: "El VMM solo aplica capacidades y cuotas de canal en Demantoid; la criptografía y políticas residen en un servicio host separado (TCB intacto)."
+          },
+          {
+            id: "BUS-03",
+            name: "On-Demand Capability Mounts & Zero-Copy Clipboard / DnD",
+            type: "breakthrough",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "NUEVO (combina Slab Arena + tokens efímeros)",
+            what: "Transferencia de archivos de varios GB y clipboard multimedia (imágenes/video) vía Slab Arena sin serialización ni saturar red, más montaje en caliente de carpetas o archivos puntuales por token temporal con permisos acotados (read-only/expiración).",
+            why: "En VDI (Infinibay) y agentes IA necesitás entregar un archivo o repo exacto a una VM por 5 minutos sin configurar exports FUSE estáticos ni abrir el host completo.",
+            hyperion: "Usa descriptores (slab_id, offset, len) en HyperBus sin parsear payloads dentro del VMM; puede acoplarse a vhost-user-fs para mounts POSIX."
+          },
+          {
+            id: "BUS-04",
+            name: "Plano vdi.computer_use y DX Nativa (exec <1ms + UI Tree + Port Hint)",
+            type: "breakthrough",
+            effort: "Medio",
+            impact: "Muy Alto",
+            refs: "NUEVO (diseñado para Agentes IA & VDI)",
+            what: "Canal dedicado de baja latencia sobre HyperBus: ejecución de procesos sub-milisegundo con streams binarios (sin base64 ni polling), lectura directa de HFB0 + árbol de accesibilidad/UI, inyección determinista de input, crash dumps automáticos y auto-port-forwarding opt-in gobernado por allowlist de puertos/UID.",
+            why: "Los agentes Computer Use hoy pierden segundos sacando screenshots por VNC y haciendo polling por SSH/QGA. Esto los vuelve 10–50x más rápidos y observables.",
+            hyperion: "Integra directo con fb_shm.dm (HFB0) y VirtioInput/HyperionCtl; auto-port-forwarding estrictamente opt-in por capabilities para evitar SSRF."
+          },
+          {
+            id: "BUS-05",
+            name: "Introspección Colaborativa (PSI, VSS/fsfreeze Sub-Segundo, Ventanas)",
+            type: "breakthrough",
+            effort: "Bajo-Medio",
+            impact: "Alto",
+            refs: "Parcial en Hyper-V/VMware · 0-exit NUEVO",
+            what: "InfiniService publica en la Telemetry Page señales vivas del SO: presión real de memoria (Linux PSI / Windows Memory Notifications), métricas de procesos/discos/red, geometría de ventanas (seamless apps/resize sin parpadeo) y coordinación rápida de VSS/fsfreeze para snapshots consistentes.",
+            why: "Permite reclaim de RAM sin thrashing, monitoreo en tiempo real con 0% overhead de VM-exits y snapshots consistentes en milisegundos (vital para vm.fork).",
+            hyperion: "Solo telemetría y coordinación UX/performance; el host nunca confía ciegamente en estos datos como control de seguridad (copia volátil con tope de 3 reintentos)."
+          },
+          {
+            id: "BUS-06",
+            name: "Shim de Compatibilidad QGA (org.qemu.guest_agent.0) sobre HyperBus",
+            type: "core",
+            effort: "Bajo",
+            impact: "Medio",
+            refs: "QEMU / Proxmox / libvirt",
+            what: "Adaptador externo (fuera del núcleo del VMM) que traduce comandos QGA clásicos (guest-ping, guest-exec, fsfreeze) al nuevo bus HyperBus para herramientas existentes que esperan el socket QGA.",
+            why: "Permite migrar Infinibay e integraciones de terceros progresivamente sin romper nada el día 1.",
+            hyperion: "Mantiene VirtioChannel existente como fallback opcional mientras se completa la transición a HyperBus."
+          }
+        ]
+      },
+      {
+        id: "cat-lifecycle",
+        icon: "🧬",
+        title: "2. Snapshots, Clonado Instantáneo y Ciclo de Vida",
+        subtitle: "Dónde Hyperion puede sacar años de ventaja a QEMU y Firecracker",
+        items: [
+          {
+            id: "LIFE-01",
+            name: "vm.fork() + Branching Copy-on-Write («Git para VMs vivas» en <15 ms)",
+            type: "breakthrough",
+            effort: "Alto",
+            impact: "Crítico",
+            refs: "Firecracker (solo Linux sin GUI) · NUEVO en Full-OS Win11+GPU",
+            what: "Clona una VM ya booteada (Linux o Windows 11 con sesión gráfica abierta) en <15 ms compartiendo páginas de RAM read-only vía userfaultfd + KVM dirty ring y disco CoW. Incluye protocolo criptográfico post-fork obligatorio: ACPI VMGENID + reseeding síncrono de virtio-rng + ajuste de HV_X64_MSR_TIME_REF_COUNT + nueva session_epoch en HyperBus.",
+            why: "Desbloquea swarms de agentes IA probando 16 ramas en paralelo sobre un entorno real, escritorios VDI instantáneos (scale-to-zero) y rollback ante fallos o malware.",
+            hyperion: "Requiere serialización completa de estado vCPU/dispositivos + RAM en memfd + disco QCOW2 CoW. Resuelve la bomba silenciosa de nonces AEAD duplicados."
+          },
+          {
+            id: "LIFE-02",
+            name: "Hitless VMM Live-Upgrade (Parchear Hyperion en <5 ms sin downtime)",
+            type: "breakthrough",
+            effort: "Medio-Alto",
+            impact: "Muy Alto",
+            refs: "Inspirado en Cloud Hypervisor / Google Borg · NUEVO con schema verificado",
+            what: "Actualiza el binario de Hyperion en producción sin apagar ni migrar la VM: pausa vCPUs, serializa el estado mínimo con schema binario verificado, pasa los FDs de /dev/kvm, memfd, TAP y vhost al nuevo binario vía SCM_RIGHTS y reanuda en <5 ms.",
+            why: "En VDI (Infinibay) y flotas 24/7, actualizar QEMU obliga a migrar cientos de VMs o cortar sesiones de usuarios. Esto elimina el mayor dolor operativo de mantener un hipervisor.",
+            hyperion: "Comparte el 80% del motor de serialización de vm.fork(). Blindado por Sofía: binario destino verificado, sandbox activo antes del handoff y deserializador verified total def."
+          },
+          {
+            id: "LIFE-03",
+            name: "GPU-Aware Suspend / Resume y Portabilidad Heterogénea (con Helios)",
+            type: "breakthrough",
+            effort: "Alto",
+            impact: "Muy Alto",
+            refs: "NUEVO (imposible con VFIO passthrough clásico)",
+            what: "Integra el ciclo de vida del estado Vulkan/CUDA de Helios y el framebuffer HFB0 dentro del snapshot de Hyperion: congela aplicaciones 3D/CAD/AI y las reanuda en otro nodo o incluso en otra GPU (NVIDIA ↔ AMD) sin cerrar la app.",
+            why: "El VFIO passthrough tradicional ata la VM al silicio físico e impide suspender/migrar sesiones gráficas. Esto vuelve real el VDI con GPU scale-to-zero.",
+            hyperion: "Coordina quiesce de colas SHM de Helios vía HyperBus + checkpoint de recursos en helios-host antes de volcar el snapshot del VMM."
+          },
+          {
+            id: "LIFE-04",
+            name: "Snapshots Completos de VM (RAM + Estado de Dispositivos + Disco)",
+            type: "core",
+            effort: "Alto",
+            impact: "Crítico",
+            refs: "QEMU, Firecracker, Cloud Hypervisor, ESXi, Proxmox",
+            what: "Guarda y restaura de forma atómica el estado de todos los vCPUs (regs, sregs, MSRs, LAPIC, XSAVE, MP state), dispositivos (PCI, VirtIO rings, AHCI, TPM, PFlash) y memoria RAM hacia disco o memoria.",
+            why: "Base indispensable de cualquier hipervisor general-purpose para backups en caliente, templates calientes, pruebas reproducibles y vm.fork().",
+            hyperion: "Agregar KVM_GET_XSAVE/LAPIC/VCPU_EVENTS en kvm_abi.dm y traits de serialización determinista en cada módulo src/*.dm."
+          },
+          {
+            id: "LIFE-05",
+            name: "Live Migration entre Hosts (Pre-Copy, Post-Copy y Storage Migration)",
+            type: "core",
+            effort: "Muy Alto",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor, ESXi, Hyper-V, Proxmox",
+            what: "Transfiere una VM encendida entre servidores físicos copiando páginas modificadas iterativamente (pre-copy) o bajo demanda (post-copy con userfaultfd) con downtime mínimo de decenas de ms.",
+            why: "Imprescindible para clusters HA, mantenimiento de nodos físicos y balanceo de carga en datacenters tradicionales.",
+            hyperion: "Aprovecha el motor de serialización de LIFE-04 + KVM_CAP_DIRTY_LOG_RING (MEM-04) + CPU models migratables (CPU-01). El panel recomienda construirlo en Fase 3 tras vm.fork()."
+          },
+          {
+            id: "LIFE-06",
+            name: "ACPI S3 (Suspend-to-RAM), S4 (Hibernate) y Watchdog Virtual",
+            type: "core",
+            effort: "Bajo-Medio",
+            impact: "Medio",
+            refs: "QEMU, Hyper-V, ESXi",
+            what: "Soporte completo de suspensión/despertar ACPI S3/S4 desde el guest y un dispositivo watchdog hardware (iTCO o virtio-watchdog) que reinicia o notifica a HyperionCtl si el kernel guest se cuelga.",
+            why: "Necesario para que sistemas desktop (Windows/Linux) suspendan limpiamente y para detección automática de kernel panics en producción.",
+            hyperion: "Extender acpi.dm (FACS wake vector, DSDT _S3/_S4) y devices.dm (AcpiPm)."
+          }
+        ]
+      },
+      {
+        id: "cat-security",
+        icon: "🛡️",
+        title: "3. Seguridad, Verificación Formal y Confidential Computing",
+        subtitle: "La ventaja injusta de Demantoid (162 teoremas) + defensa en profundidad",
+        items: [
+          {
+            id: "SEC-01",
+            name: "Jailer y Sandboxing Estricto (seccomp-bpf autogenerado + Landlock)",
+            type: "core",
+            effort: "Medio",
+            impact: "Crítico",
+            refs: "Firecracker, Cloud Hypervisor, Crosvm",
+            what: "Aísla cada instancia de Hyperion en namespaces dedicados (user/mount/pid/net), drop de privilegios, chroot/pivot_root, Landlock restringido solo a sus rutas de disco/sockets y filtros seccomp-bpf generados dinámicamente según los dispositivos activos.",
+            why: "Hoy Hyperion corre sin sandbox: un solo bug en código no verificado compromete el host entero. Es el prerequisito #1 para multi-tenancy y agentes IA hostiles.",
+            hyperion: "Pure Demantoid vía syscalls prctl/seccomp/landlock_create_ruleset en kvm_abi.dm; política mínima declarativa derivada de VmConfig."
+          },
+          {
+            id: "SEC-02",
+            name: "Perfil strict-verified + Attestation Combinada (TEE Hardware + specs.lock)",
+            type: "breakthrough",
+            effort: "Alto",
+            impact: "Muy Alto",
+            refs: "NUEVO — Exclusivo de Hyperion/Demantoid",
+            what: "Un modo de ejecución auditable donde toda la frontera MMIO/VirtIO/PCI/DMA/HyperBus está cubierta por teoremas verificados (dm verify --check-lock specs.lock) y el VMM emite una attestation criptográfica que une el quote de hardware (SEV-SNP/TDX/TPM) con el hash de los teoremas formales compilados en el binario.",
+            why: "Ningún hipervisor general-purpose puede probarle matemáticamente a un cliente financiero, médico o gubernamental qué invariantes protegen su frontera VMM. Foso irreplicable por QEMU.",
+            hyperion: "Expande los 162 verified total def actuales para cerrar 100% del parsing de entrada del guest y firma el manifiesto specs.lock en tiempo de build."
+          },
+          {
+            id: "SEC-03",
+            name: "Confidential Computing (AMD SEV-SNP / Intel TDX + guest_memfd)",
+            type: "future",
+            effort: "Muy Alto",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor, Hyper-V, ESXi",
+            what: "Cifrado de RAM y estado de vCPU por hardware con protección contra un host comprometido, usando el nuevo API Linux KVM guest_memfd, medición inicial de firmware/kernel y vTPM cifrado.",
+            why: "Requisito creciente para Sovereign AI, datos regulados y cargas confidenciales donde el dueño de la VM no confía en el administrador del host.",
+            hyperion: "Requiere KVM_CREATE_GUEST_MEMFD, KVM_SEV_SNP_* / KVM_TDX_* ioctls y marcar páginas compartidas (VirtIO bounce buffers / vsock) explícitamente como unencrypted."
+          },
+          {
+            id: "SEC-04",
+            name: "Aislamiento de Dispositivos por Proceso (Device-Process Isolation)",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Alto",
+            refs: "Crosvm, Cloud Hypervisor, QEMU (vhost-user)",
+            what: "Saca backends complejos o parsers peligrosos (red L7, filesystems, almacenamiento distribuido, GPU, USB) fuera del proceso Hyperion hacia workers sin privilegios conectados vía vhost-user / SCM_RIGHTS.",
+            why: "Limita el radio de explosión: si un atacante compromete el stack de red o filesystem, sigue encerrado fuera del proceso con acceso a /dev/kvm y la RAM completa.",
+            hyperion: "Balanceado por el panel (Elena+Sofía): aislar backends complejos vía vhost-user, sin fragmentar dispositivos PCI triviales que matarían la latencia."
+          },
+          {
+            id: "SEC-05",
+            name: "Doble Perfil de Seguridad: Confidential vs Agent-Sandbox (Capability Guardrails)",
+            type: "breakthrough",
+            effort: "Medio",
+            impact: "Muy Alto",
+            refs: "NUEVO (resuelve el choque TEE vs Guardrails IA)",
+            what: "Dos perfiles explícitos de seguridad: (1) Confidential (Zero-Trust Host: RAM cifrada, cero introspección), y (2) Agent-Sandbox (Zero-Trust Guest: enforcement de políticas fuera del guest sobre HyperBus, disco, red-sidecar y mounts que ni siquiera root/SYSTEM puede evadir).",
+            why: "Un agente IA víctima de prompt injection desactiva cualquier EDR dentro del guest. Hacer cumplir las capacidades en la frontera del hipervisor detiene la exfiltración de raíz.",
+            hyperion: "Evita el error de espiar offsets internos del kernel Win11 HVCI; aplica guardrails verificados sobre eventos de frontera de I/O."
+          },
+          {
+            id: "SEC-06",
+            name: "Cifrado de Discos en Reposo (LUKS / QCOW2 AES-XTS) y Zeroize de RAM",
+            type: "future",
+            effort: "Medio",
+            impact: "Medio",
+            refs: "QEMU, ESXi, Hyper-V",
+            what: "Cifrado transparente de bloques en el motor QCOW2/RAW con llaves inyectadas por HyperionCtl (nunca en CLI/spec en texto plano) y borrado criptográfico (zeroize) de páginas de RAM al destruir la VM.",
+            why: "Cumplimiento regulatorio (SOC2/HIPAA/ISO27001) en entornos multi-tenant y edge donde los discos físicos pueden ser robados.",
+            hyperion: "Aprovecha std.crypto (AES-256 + volatile zeroize!) ya incluido en Demantoid stdlib."
+          }
+        ]
+      },
+      {
+        id: "cat-storage",
+        icon: "💾",
+        title: "4. Almacenamiento y Sistemas de Archivos Compartidos",
+        subtitle: "Performance de IOPS real, almacenamiento distribuido y carpetas host-guest",
+        items: [
+          {
+            id: "STO-01",
+            name: "Motor Async I/O con io_uring + VirtIO-Blk Multi-Queue + Packed Virtqueues",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Crítico",
+            refs: "QEMU, Cloud Hypervisor, Crosvm",
+            what: "Reemplaza E/S sincrónica bloqueante en VirtioBlk por colas asíncronas Linux io_uring (submission/completion rings compartidos con el kernel), múltiples virtqueues paralelas por vCPU y soporte opcional de Packed Virtqueues (VirtIO 1.1+).",
+            why: "Sin I/O asíncrono ni multi-queue, bases de datos, compilaciones grandes o boots paralelos de Windows sufren colas bloqueadas y latencia de cola altísima.",
+            hyperion: "Agregar io_uring_setup/enter en kvm_abi.dm y extender virtio.dm (actualmente solo split virtqueue simple)."
+          },
+          {
+            id: "STO-02",
+            name: "vhost-user-blk (Storage Distribuido, SPDK, Ceph, NVMe-oF)",
+            type: "core",
+            effort: "Medio",
+            impact: "Muy Alto",
+            refs: "QEMU, Cloud Hypervisor",
+            what: "Protocolo estándar vhost-user sobre Unix socket + memfd que delega el dataplane de bloques a daemons externos de altísimo rendimiento (SPDK, Ceph, ZFS/LVM gateways, backends cloud).",
+            why: "Permite conectar Hyperion a cualquier storage empresarial sin meter librerías C de Ceph/iSCSI dentro del VMM.",
+            hyperion: "Reutiliza la infraestructura memfd y eventfd ya presente en memory.dm y vhost.dm."
+          },
+          {
+            id: "STO-03",
+            name: "virtio-fs + Ventana DAX (Directorios Compartidos Host-Guest)",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Muy Alto",
+            refs: "QEMU, Cloud Hypervisor, Crosvm, Apple VZ",
+            what: "Comparte directorios del host hacia Linux/Windows (vía WinFsp/virtiofsd) con semántica POSIX real, alta velocidad y mapeo directo opcional de archivos en memoria física del guest (DAX) evitando doble caché.",
+            why: "Esencial para entornos dev, contenedores/sandboxes, montaje de modelos IA pesados (read-only compartidos entre 50 VMs) y carpetas compartidas en VDI.",
+            hyperion: "Conectar con virtiofsd externo vía vhost-user-fs (TCB mínimo) o implementar daemon separado en Demantoid."
+          },
+          {
+            id: "STO-04",
+            name: "Controlador NVMe Emulado (Namespaces, Colas I/O, Driver Inbox Win/Linux)",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Alto",
+            refs: "QEMU, ESXi, Hyper-V, bhyve",
+            what: "Dispositivo PCIe NVMe 1.4/2.0 con Admin Queue + múltiples I/O Submission/Completion Queues, MSI-X por cola y soporte TRIM/Deallocate.",
+            why: "A diferencia de VirtIO-Blk, NVMe tiene driver nativo inbox en Windows 10/11, Linux, BSD y UEFI: bootea Windows a máxima velocidad sin inyectar drivers virtio-win en la instalación.",
+            hyperion: "Excelente reemplazo moderno de AHCI (ahci.dm) para instalaciones limpias de Windows y workloads de alto paralelismo."
+          },
+          {
+            id: "STO-05",
+            name: "virtio-scsi + Hotplug de Discos + Live Resize y QoS (IOPS/MBps)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "QEMU, Proxmox, ESXi",
+            what: "Permite conectar/desconectar discos en caliente (hotplug/unplug), agrandar volúmenes sin reiniciar (online resize con notificación de config-change), aplicar límites de IOPS/ancho de banda por disco y soportar cientos de LUNs vía virtio-scsi.",
+            why: "Operación estándar de nube/VDI: ningún usuario quiere apagar su máquina para agregar un disco secundario o agrandar C:/.",
+            hyperion: "Requiere hotplug PCIe o controlador virtio-scsi + comandos vm.disk_attach / vm.disk_resize en control.dm."
+          },
+          {
+            id: "STO-06",
+            name: "Backups Incrementales con Changed Block Tracking (Dirty Bitmaps)",
+            type: "future",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "QEMU, Proxmox PBS, VMware CBT",
+            what: "Mantiene un bitmap persistente en QCOW2/VMM marcando qué bloques cambiaron desde el último backup, permitiendo copias incrementales en segundos sin leer el disco completo.",
+            why: "Clave para backup empresarial real en clusters Infinibay sin saturar el I/O de disco.",
+            hyperion: "Extensión limpia del motor qcow2.dm + comando HyperionCtl para rotar y exportar bitmaps."
+          }
+        ]
+      },
+      {
+        id: "cat-net",
+        icon: "🌐",
+        title: "5. Networking de Alto Rendimiento y Red Programable",
+        subtitle: "Escalabilidad de red, operación rootless y firewall para agentes IA",
+        items: [
+          {
+            id: "NET-01",
+            name: "Firewall de Red Programable L7 en Sidecar (vhost-user-net / netns)",
+            type: "breakthrough",
+            effort: "Medio-Alto",
+            impact: "Crítico",
+            refs: "NUEVO (consenso Lucas+Sofía+Elena: DX declarativa + TCB intacto)",
+            what: "Un proceso sidecar aislado fuera del VMM conectado por vhost-user-net que implementa políticas declarativas por VM: egress allowlist por dominio/SNI/IP, bloqueo de metadata/RFC1918, mocking determinista de APIs y registro auditable de tráfico, configurado directo en el VmSpec sin tocar iptables/OVS.",
+            why: "Permite darle root a un agente autónomo dentro de una VM garantizando físicamente que no puede exfiltrar datos ni atacar la red interna.",
+            hyperion: "Mantiene cero parsers TCP/TLS/DNS dentro de Hyperion (veto de Sofía respetado) y logra la UX de 1 línea en VmSpec (requisito de Lucas)."
+          },
+          {
+            id: "NET-02",
+            name: "vhost-user-net + Multi-Queue Escalable (>4 colas, RSS/TSO/GSO/USO)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor",
+            what: "Supera el tope actual de 4 colas en VirtioNet (control.dm:clamp_net_queues), agrega Receive Side Scaling (RSS), offloads TCP/UDP modernos y backend vhost-user-net para integrarse con OVS-DPDK o el sidecar NET-01.",
+            why: "Cargas de red de 10–100 Gbps y VMs con 8–32 vCPUs saturan rápidamente 4 colas o el datapath TAP básico.",
+            hyperion: "Actualizar límite verificado en control.dm, negotiating VIRTIO_NET_F_RSS / CTRL_VQ en virtio.dm y cliente vhost-user."
+          },
+          {
+            id: "NET-03",
+            name: "Networking Rootless / User-Mode Externo (passt / gvproxy)",
+            type: "core",
+            effort: "Bajo-Medio",
+            impact: "Alto",
+            refs: "QEMU+passt, Podman, Apple VZ",
+            what: "Conecta la NIC VirtIO-Net de la VM a un proceso externo sin privilegios (como passt) vía Unix socket en lugar de exigir CAP_NET_ADMIN y bridges/TAPs en el host.",
+            why: "Permite que cualquier desarrollador ejecute hyperion run con conectividad completa a internet sin sudo, sin tocar interfaces de red ni Docker privileged.",
+            hyperion: "Solo requiere soportar backend de socket stream/seqpacket en VirtioNet (sin embeber stack TCP/IP en Hyperion)."
+          },
+          {
+            id: "NET-04",
+            name: "Aceleración Kernel-Bypass AF_XDP (Zero-Copy NIC-to-VM)",
+            type: "future",
+            effort: "Medio-Alto",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor",
+            what: "Conecta las colas de VirtIO-Net a sockets Linux AF_XDP para mover paquetes casi zero-copy desde la NIC física al guest sin sacrificar el stack del kernel como hace DPDK.",
+            why: "Latencia ultra-baja (microsegundos) para VDI masivo, gaming cloud, telecomunicaciones y NFV sin la complejidad operativa de DPDK.",
+            hyperion: "Ideal como backend opcional en vhost-user-net o worker dedicado."
+          },
+          {
+            id: "NET-05",
+            name: "Hotplug de NICs, VLAN Tagging, Shaping/QoS y Port Mirroring",
+            type: "core",
+            effort: "Medio",
+            impact: "Medio-Alto",
+            refs: "QEMU, Proxmox, ESXi, Hyper-V",
+            what: "Agregar o quitar tarjetas de red sin reiniciar la VM, limitar ancho de banda (egress/ingress rate-limiting), aislar por VLAN y espejar tráfico (TAP/SPAN) para diagnóstico.",
+            why: "Operación básica en plataformas multi-tenant y entornos de red complejos.",
+            hyperion: "Comandos vm.net_attach / vm.net_detach en HyperionCtl + token bucket en TX/RX."
+          },
+          {
+            id: "NET-06",
+            name: "SR-IOV + VirtIO-Net Failover (Live Migration con VF Físico)",
+            type: "future",
+            effort: "Alto",
+            impact: "Medio",
+            refs: "QEMU, Cloud Hypervisor, Hyper-V",
+            what: "Asocia una Virtual Function física (SR-IOV vía VFIO) con una VirtIO-Net de respaldo (VIRTIO_NET_F_STANDBY): el tráfico corre a velocidad de hardware y al migrar la VM desenchufa el VF sin cortar conexiones.",
+            why: "Resuelve el dilema clásico entre rendimiento bare-metal de red y movilidad de VMs.",
+            hyperion: "Depende de HW-01 (VFIO) y HW-03 (PCIe hotplug)."
+          }
+        ]
+      },
+      {
+        id: "cat-hw",
+        icon: "🔌",
+        title: "6. PCIe Passthrough, vIOMMU, GPU y USB",
+        subtitle: "Acceso a hardware real, periféricos y gráficos avanzados",
+        items: [
+          {
+            id: "HW-01",
+            name: "VFIO PCIe Passthrough Completo (GPU dedicada, NVMe, NIC, MSI-X)",
+            type: "core",
+            effort: "Alto",
+            impact: "Crítico",
+            refs: "QEMU, Cloud Hypervisor, Crosvm, bhyve",
+            what: "Asigna dispositivos PCIe físicos del host directamente a una VM usando /dev/vfio/vfio (o el nuevo iommufd): mapeo de BARs MMIO como memslots KVM, DMA mapping de RAM guest, passthrough de MSI/MSI-X por irqfd, FLR reset y Option ROMs.",
+            why: "Indispensable para usuarios que quieren pasar una GPU RTX dedicada para CUDA/gaming, un NVMe entero o una NIC 25G/100G a una VM.",
+            hyperion: "main.dm ya sondea /dev/vfio/vfio y kvm_abi.dm define constantes VFIO; falta el módulo vfio.dm completo (idealmente sobre iommufd moderno)."
+          },
+          {
+            id: "HW-02",
+            name: "vIOMMU Formalmente Verificado (virtio-iommu / Intel VT-d DMAR)",
+            type: "breakthrough",
+            effort: "Alto",
+            impact: "Muy Alto",
+            refs: "QEMU, Cloud Hypervisor · Verificación formal: NUEVO",
+            what: "Expone una IOMMU virtual al guest (virtio-iommu más simple y portable, o Intel VT-d con tabla ACPI DMAR) para aislar dominios DMA por dispositivo, soportar DPDK/VFIO dentro del guest y bloquear ataques DMA desde drivers comprometidos.",
+            why: "Cierra una clase entera de vulnerabilidades DMA y habilita virtualización anidada de dispositivos y seguridad multi-dispositivo real.",
+            hyperion: "Las tablas de traducción IOVA→GPA y validación de dominios DMA son candidatas perfectas para verified total def en Demantoid."
+          },
+          {
+            id: "HW-03",
+            name: "Hotplug Nativo de Dispositivos PCIe (Root Ports + ACPI/SHPC)",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor, ESXi",
+            what: "Modela PCIe Root Ports con capacidades de Slot Control/Status y notificaciones ACPI/PCIe hotplug para insertar y remover discos, NICs, GPUs o dispositivos SHM en tiempo de ejecución.",
+            why: "Requisito estructural para elasticidad real en servidores y escritorios sin reboots.",
+            hyperion: "Extender pci.dm (bridge/root-port config space + MSI hotplug) y acpi.dm (métodos _EJ0/_STA)."
+          },
+          {
+            id: "HW-04",
+            name: "Controlador USB 3.x (xHCI) + Passthrough y Redirección USB sobre Red",
+            type: "core",
+            effort: "Alto",
+            impact: "Alto",
+            refs: "QEMU, Crosvm, VirtualBox, VMware",
+            what: "Controlador PCIe xHCI moderno (saltándose UHCI/EHCI legacy) con soporte para pasar dispositivos USB físicos del host (llaves YubiKey, tokens fiscales, webcams, dongles) y redirección USB remota (USB/IP o canal HyperBus) desde infinigpu-client.",
+            why: "Crítico en VDI corporativo y desarrollo embedded: muchísimos usuarios dependen de smartcards, tokens bancarios, cámaras o dispositivos USB locales.",
+            hyperion: "Implementar xHCI limpio (sin USB 1.1/2.0 legacy); ya existe UI de USB picker en infinigpu-client que puede integrarse."
+          },
+          {
+            id: "HW-05",
+            name: "GPU Paravirtual 3D (virtio-gpu Native Context / Cross-Domain DMA-BUF) y vGPU",
+            type: "future",
+            effort: "Muy Alto",
+            impact: "Alto",
+            refs: "Crosvm, QEMU (Venus), ESXi (vGPU)",
+            what: "Soporte en VirtIO-GPU para contextos 3D/Vulkan nativos (sin virglrenderer C embebido en el VMM: delegando vía vhost-user-gpu/DMA-BUF) o Mediated Devices (SR-IOV/mdev) para particionar GPUs físicas.",
+            why: "Complementa a Helios en escenarios Linux-on-Linux estándar donde no se quiere instalar ICD custom en el guest.",
+            hyperion: "El panel advierte NO embeber virglrenderer en C dentro de Hyperion; solo vía vhost-user-gpu externo o potenciar Helios."
+          },
+          {
+            id: "HW-06",
+            name: "Multi-Monitor Dinámico, HDR / VRR y Video Codec Paravirtual",
+            type: "future",
+            effort: "Medio",
+            impact: "Medio-Alto",
+            refs: "Crosvm, VMware, Parallels, Hyper-V",
+            what: "Múltiples scanouts independientes en VirtIO-GPU/HFB0 (2–4 monitores con DPI independiente), soporte 10-bit/HDR, refresh rate dinámico y decodificación/codificación de video asistida por host.",
+            why: "Eleva la experiencia VDI/Workstation (Infinibay + InfiniGPU) a nivel de monitor físico nativo para diseñadores y traders.",
+            hyperion: "Extender VirtioGpu2d (hoy 1 scanout) y formato HFB0 v2 con múltiples head descriptors."
+          }
+        ]
+      },
+      {
+        id: "cat-cpu",
+        icon: "⚙️",
+        title: "7. Motor CPU, Arquitecturas y Topología",
+        subtitle: "Portabilidad de silicio, escalado SMP/NUMA y más allá de x86-64",
+        items: [
+          {
+            id: "CPU-01",
+            name: "Perfiles de CPU Migratables y Feature Masking (Baselines CPUID)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor, ESXi (EVC), Hyper-V",
+            what: "Perfiles declarativos de CPUID/MSRs (ej. x86-64-v3, EPYC-Genoa, SapphireRapids, host-passthrough) que exponen un conjunto estable de instrucciones (AVX2/AVX-512/AES-NI) enmascarando diferencias entre hosts.",
+            why: "Sin perfiles migratables, un snapshot o live migration tomado en un CPU nuevo crashea al restaurarse en un nodo levemente más viejo.",
+            hyperion: "Extender x86_cpu.dm con políticas de filtrado de hojas CPUID y verificación de compatibilidad al restaurar snapshots."
+          },
+          {
+            id: "CPU-02",
+            name: "Topología NUMA Virtual (Tablas ACPI SRAT/SLIT + Pinning de RAM)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor, ESXi, Hyper-V",
+            what: "Expone múltiples nodos NUMA al guest (generando tablas ACPI SRAT y SLIT) y vincula cada memslot y grupo de vCPUs al nodo NUMA físico correspondiente vía mbind/set_mempolicy.",
+            why: "En servidores dual-socket o AMD EPYC/Threadripper con >16 vCPUs, ignorar NUMA penaliza 30–50% el rendimiento de memoria y bases de datos.",
+            hyperion: "Agregar generadores SRAT/SLIT verificados en acpi.dm y mbind en memory.dm."
+          },
+          {
+            id: "CPU-03",
+            name: "CPU Hotplug / Hot-Unplug en Caliente",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Medio-Alto",
+            refs: "QEMU, Cloud Hypervisor, ESXi, Hyper-V",
+            what: "Permite agregar o retirar vCPUs mientras Linux/Windows sigue corriendo mediante dispositivos ACPI CPU hotplug (GED/AML) y creación dinámica de hilos KVM_CREATE_VCPU.",
+            why: "Escalado vertical automático ante picos de carga sin reiniciar servicios ni sesiones VDI.",
+            hyperion: "Definir max_vcpus en MADT + eventos ACPI SCI en acpi.dm y control.dm (vm.set_vcpus)."
+          },
+          {
+            id: "CPU-04",
+            name: "Soporte Multi-Arquitectura: ARM64 (aarch64) y RISC-V",
+            type: "future",
+            effort: "Muy Alto",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor, Firecracker, Crosvm, Apple VZ",
+            what: "Backend KVM para ARM64 (GICv3, PL011 UART, Device Tree / ACPI ARM, UEFI AA64, PCIe ECAM) para correr en servidores AWS Graviton, Ampere Altra, NVIDIA Grace y edge ARM.",
+            why: "ARM64 ya domina eficiencia energética en cloud y edge IA (Grace Hopper/Blackwell). Mantenerse solo x86-64 limita el mercado futuro.",
+            hyperion: "Extraer trait de arquitectura en vmm.dm; el 70% (VirtIO, QCOW2, HyperBus, HyperionCtl, PCIe) ya es agnóstico a x86."
+          },
+          {
+            id: "CPU-05",
+            name: "Virtualización Anidada (Nested KVM / VMX / SVM) y Enlightened VMCS",
+            type: "core",
+            effort: "Medio",
+            impact: "Medio-Alto",
+            refs: "QEMU, Hyper-V, ESXi",
+            what: "Exposición controlada de VMX/SVM, MSRs de capacidades anidadas, Hyper-V Enlightened VMCS (eVMCS) y guardado de estado anidado (KVM_GET_NESTED_STATE) para correr Docker/WSL2/KVM dentro de una VM.",
+            why: "Indispensable para desarrolladores Windows 11 (WSL2 / Docker Desktop / VBS) y entornos de CI que lanzan sus propias VMs.",
+            hyperion: "Configurar MSRs y CPUID en x86_cpu.dm + soporte KVM_GET/SET_NESTED_STATE para snapshots."
+          },
+          {
+            id: "CPU-06",
+            name: "vPMU, KVM Steal Time (pvclock/kvmclock) y Paravirt Spinlocks",
+            type: "core",
+            effort: "Bajo-Medio",
+            impact: "Medio-Alto",
+            refs: "QEMU, Cloud Hypervisor, Firecracker",
+            what: "Expone contadores de performance hardware (vPMU para perf/profiling dentro del guest), reloj paravirtual kvmclock estable sin drift y notificación de steal-time para que el scheduler del guest no desperdicie CPU esperando locks.",
+            why: "Mejora la precisión temporal (clave en DBs distribuidas), evita falsos cuelgues bajo overcommit y habilita profiling real dentro de la VM.",
+            hyperion: "KVM_CAP_PMU_EVENT_FILTER y hojas CPUID 0x40000001 en x86_cpu.dm."
+          }
+        ]
+      },
+      {
+        id: "cat-mem",
+        icon: "🧠",
+        title: "8. Memoria Avanzada y Elasticidad",
+        subtitle: "Sobresuscripción inteligente sin degradar rendimiento",
+        items: [
+          {
+            id: "MEM-01",
+            name: "virtio-mem — Memoria Elástica Moderna (reemplazo del Balloon clásico)",
+            type: "core",
+            effort: "Medio-Alto",
+            impact: "Muy Alto",
+            refs: "QEMU, Cloud Hypervisor",
+            what: "Dispositivo paravirtual que enchufa y desenchufa bloques de RAM (2 MB+) de forma determinista y compatible con NUMA, VFIO y memoria pineada, avisando al SO guest con precisión qué regiones puede devolver al host.",
+            why: "VirtIO-Balloon clásico es ciego, fragmenta páginas 4 KB, provoca OOM/thrashing en Windows y se rompe con VFIO. virtio-mem es el estándar moderno para densidad en cloud y VDI.",
+            hyperion: "Nuevo dispositivo VirtioMem en virtio.dm + MADV_DONTNEED/fallocate en memory.dm + integración con señales PSI de HyperBus."
+          },
+          {
+            id: "MEM-02",
+            name: "virtio-pmem / NVDIMM Virtual (Page-Cache Bypass)",
+            type: "future",
+            effort: "Medio",
+            impact: "Medio",
+            refs: "QEMU, Cloud Hypervisor, Firecracker",
+            what: "Expone archivos del host (ej. imágenes rootfs o pesos de modelos IA) como memoria persistente mapeada directamente en el guest, eliminando la doble caché de páginas entre host y guest.",
+            why: "Ahorra gigabytes de RAM cuando corrés decenas de VMs o agentes compartiendo el mismo rootfs o binarios base.",
+            hyperion: "Memslot respaldado en archivo mmap + virtqueue de flush en virtio.dm."
+          },
+          {
+            id: "MEM-03",
+            name: "KSM (Kernel Samepage Merging) y Políticas de Overcommit",
+            type: "core",
+            effort: "Bajo",
+            impact: "Medio",
+            refs: "QEMU, Proxmox, ESXi (TPS)",
+            what: "Opt-in de madvise(MADV_MERGEABLE) sobre slots de RAM anónima (desactivable por seguridad contra ataques side-channel entre tenants distintos) para deduplicar páginas idénticas entre VMs homogéneas.",
+            why: "En granjas VDI de un mismo tenant (ej. 30 escritorios Windows 11 iguales) puede reducir el consumo real de RAM en 25–45%.",
+            hyperion: "Trivial en memory.dm (madvise flag en VmConfig); documentar claramente su exclusión en modo multi-tenant estricto."
+          },
+          {
+            id: "MEM-04",
+            name: "Dirty-Page Tracking Moderno (KVM_CAP_DIRTY_LOG_RING)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "QEMU, Cloud Hypervisor",
+            what: "Usa el anillo por vCPU KVM_DIRTY_RING en lugar del bitmap global legacy para rastrear páginas escritas por el guest con latencia acotada y sin pausas de escaneo masivo.",
+            why: "Pilar técnico indispensable para que vm.fork(), snapshots incrementales y live migration no congelen la VM bajo carga pesada de escritura.",
+            hyperion: "Agregar KVM_CAP_DIRTY_LOG_RING y KVM_RESET_DIRTY_RINGS en kvm_abi.dm y kvm.dm."
+          },
+          {
+            id: "MEM-05",
+            name: "Hugepages de 1 GiB (hugetlbfs explícito) y Pre-Faulting Controlado",
+            type: "core",
+            effort: "Bajo",
+            impact: "Medio",
+            refs: "QEMU, Cloud Hypervisor, ESXi",
+            what: "Extiende el soporte actual de 2 MiB (MAP_HUGETLB) a páginas de 1 GiB (MAP_HUGE_1GB) y archivos en hugetlbfs, con opción de pre-touch para evitar page-faults en caliente.",
+            why: "Reduce drásticamente los TLB misses en VMs grandes (>=32 GiB RAM) de bases de datos o inferencia local.",
+            hyperion: "Extender memory.dm (align_up_1g verified total def + flags MAP_HUGE_1GB)."
+          }
+        ]
+      },
+      {
+        id: "cat-obs",
+        icon: "🔬",
+        title: "9. Debugging, Observabilidad y Forensics",
+        subtitle: "Ver exactamente qué pasa adentro y afuera de la VM sin adivinanzas",
+        items: [
+          {
+            id: "OBS-01",
+            name: "Grabación Determinista de I/O y Rollback Forense",
+            type: "breakthrough",
+            effort: "Alto",
+            impact: "Alto",
+            refs: "QEMU icount (lento) · NUEVO enfoque práctico en frontera I/O",
+            what: "Registra de forma inmutable y fuera del guest la secuencia de eventos externos (red sidecar, disco, HyperBus, input) acoplada a snapshots rápidos para retroceder ante una acción maliciosa de un agente IA y auditar exactamente qué ocurrió.",
+            why: "Cuando un agente autónomo borra algo o intenta una intrusión, los logs dentro del guest pueden ser alterados; el registro externo + rollback en ms lo vuelve auditable y reversible.",
+            hyperion: "Aprovecha el motor de snapshots/dirty-ring + log append-only en el sidecar de red y frontera HyperBus."
+          },
+          {
+            id: "OBS-02",
+            name: "GDB Remote Stub (gdbserver KVM) y Guest Crash Dump (ELF)",
+            type: "core",
+            effort: "Medio",
+            impact: "Medio-Alto",
+            refs: "QEMU, Cloud Hypervisor, bhyve",
+            what: "Servidor GDB sobre TCP/Unix que permite debuggear kernels Linux, drivers propios (como infinibay_bus.sys o OVMF) con breakpoints hardware KVM_SET_GUEST_DEBUG, más volcado de memoria en formato ELF ante BSOD/kernel panic.",
+            why: "Acelera 10x el desarrollo del propio Hyperion, de drivers Windows/Linux y el análisis post-mortem de caídas del guest.",
+            hyperion: "Agregar KVM_SET_GUEST_DEBUG y manejo de KVM_EXIT_DEBUG en kvm.dm + módulo gdbstub.dm."
+          },
+          {
+            id: "OBS-03",
+            name: "Telemetría Estructurada Nativa (Prometheus / OpenTelemetry / VM-Exit Profiler)",
+            type: "core",
+            effort: "Bajo-Medio",
+            impact: "Alto",
+            refs: "Firecracker, Cloud Hypervisor, ESXi",
+            what: "Expone contadores granulares en HyperionCtl y endpoint de métricas: VM-exits por motivo (IO/MMIO/HLT/IRQ), latencia p50/p99 de VirtIO-Blk/Net/HyperBus, bytes de disco/red y uso de memoria por slot.",
+            why: "Hoy vm.stats es básico; para optimizar rendimiento real en producción hace falta saber exactamente qué dispositivo o exit está quemando CPU.",
+            hyperion: "Expandir VmStats en vmm.dm con histogramas lock-free y evento periódico opcional en control.dm."
+          },
+          {
+            id: "OBS-04",
+            name: "Consola Serial Multiplexada + Ring Buffer de Early-Boot Persistente",
+            type: "core",
+            effort: "Bajo",
+            impact: "Medio",
+            refs: "QEMU, Firecracker, Cloud Hypervisor",
+            what: "Mantiene un ring buffer circular en memoria/archivo con los últimos 256 KB de salida COM1 + OVMF debugcon (0x402), consultable en cualquier momento vía HyperionCtl incluso si nadie estaba conectado al arrancar.",
+            why: "Evita el clásico problema de VMs que fallan al bootear y nadie capturó el mensaje de OVMF o kernel panic.",
+            hyperion: "Extender Serial16550 y firmware.dm debugcon + op vm.console_tail en control.dm."
+          },
+          {
+            id: "OBS-05",
+            name: "VMI Selectiva en Fronteras (sin offsets frágiles de Win11 HVCI)",
+            type: "future",
+            effort: "Alto",
+            impact: "Medio",
+            refs: "Xen / LibVMI (reimaginada sin penalidad EPT)",
+            what: "Hooks selectivos de bajo impacto para casos especializados de investigación/seguridad Linux (eventos de escritura en páginas críticas / syscalls) estrictamente opcionales y fuera del perfil Confidential.",
+            why: "Útil en laboratorios de malware/forensics Linux; el panel acordó NO usarlo en Windows 11 HVCI por fragilidad y penalidad de VM-exits.",
+            hyperion: "Solo modo explícito en perfil Agent-Sandbox; prioridad menor que los Capability Guardrails en frontera I/O."
+          }
+        ]
+      },
+      {
+        id: "cat-ctl",
+        icon: "🎛️",
+        title: "10. Control Plane, Orquestación y Developer Experience",
+        subtitle: "Hacer de Hyperion un placer de operar, embeber y automatizar",
+        items: [
+          {
+            id: "CTL-01",
+            name: "Control Plane Transaccional API-First (HyperionCtl v2 + Hot-Reconfig)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "Firecracker, Cloud Hypervisor + evolución propia",
+            what: "Evoluciona hyperionctl/1.0 a operaciones declarativas e idempotentes (apply/diff de recursos en caliente, suscripción selectiva a eventos, backpressure, versionado estricto y SDKs generados para TypeScript/Rust/Python/Demantoid).",
+            why: "En 2027 los clientes del VMM no son scripts bash sino orquestadores de agentes IA, plataformas VDI y control planes distribuidos.",
+            hyperion: "Mantener transporte AF_UNIX NDJSON liviano (con opción framing binario/gRPC bridge externo) y esquema versionado en control.dm."
+          },
+          {
+            id: "CTL-02",
+            name: "Integración Cloud-Native (OCI / Kata Runtime Shim + cloud-init/Ignition Nativo)",
+            type: "core",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "Firecracker, Cloud Hypervisor, Kata, libkrun",
+            what: "Permite arrancar imágenes OCI/Docker directo como micro-VMs aisladas con Hyperion y entregar metadata cloud-init/Ignition vía fw_cfg o HyperBus sin fabricar ISOs temporales.",
+            why: "Abre Hyperion al ecosistema Kubernetes/CI/sandboxes con adopción inmediata para equipos que ya empaquetan todo en contenedores.",
+            hyperion: "Inyectar metadata en firmware.dm (fw_cfg opt/org.hyperion/userdata) y crear shim OCI liviano externo."
+          },
+          {
+            id: "CTL-03",
+            name: "hyperion-img CLI Nativo (Gestión Completa de QCOW2/RAW en Demantoid)",
+            type: "core",
+            effort: "Bajo-Medio",
+            impact: "Alto",
+            refs: "QEMU (qemu-img)",
+            what: "Subcomandos integrados en hyperion img: create, info, check, resize, snapshot, rebase, commit, compact y convert entre RAW y QCOW2 v3 sin depender de tener qemu-img instalado en el host.",
+            why: "Hoy Hyperion ya tiene un motor QCOW2 puro en Demantoid (qcow2.dm), pero Infinibay todavía depende de qemu-img para crear/clonar/redimensionar imágenes. Esto elimina la última dependencia de QEMU.",
+            hyperion: "Exponer las primitivas de qcow2.dm en main.dm como subcomando hyperion img."
+          },
+          {
+            id: "CTL-04",
+            name: "Librería Embebible (libhyperion / C ABI + SDK Demantoid)",
+            type: "future",
+            effort: "Medio",
+            impact: "Alto",
+            refs: "libkrun, Apple Virtualization.framework",
+            what: "Empaqueta el motor de Hyperion como librería enlazable (.so/.a con C ABI limpio + módulo Demantoid) para que cualquier aplicación (backends, runners de agentes IA, clientes desktop) cree y gobierne VMs in-process o en subproceso gestionado.",
+            why: "Cumple la promesa del README («Standalone General Purpose Linux KVM Virtualization Library») y abre casos de uso que un binario monolítico no cubre.",
+            hyperion: "Definir fachada pública estable sobre vmm.dm y control.dm."
+          },
+          {
+            id: "CTL-05",
+            name: "Resource Governance y QoS Nativo (cgroups v2, CPU Quota, I/O & Net Caps)",
+            type: "core",
+            effort: "Bajo-Medio",
+            impact: "Medio-Alto",
+            refs: "QEMU+libvirt, Proxmox, ESXi",
+            what: "Integración directa con cgroups v2 (cpu.max, memory.high/max, io.max) y limitadores internos de IOPS/ancho de banda por VM para prevenir vecinos ruidosos.",
+            why: "Esencial en hosts compartidos donde 1 VM maliciosa o pesada no puede ahogar a las demás.",
+            hyperion: "Declarable en VmSpec y aplicado en el arranque por el jailer (SEC-01)."
+          }
+        ]
+      },
+      {
+        id: "cat-traps",
+        icon: "🚫",
+        title: "11. Trampas de Otros Hipervisores — Qué NO Implementar (Consenso 4/4)",
+        subtitle: "Features obsoletos, venenos de seguridad o sumideros de ingeniería que el panel recomienda evitar",
+        items: [
+          {
+            id: "TRAP-01",
+            name: "Emulación de Hardware Legacy de los 90 (i440FX, SeaBIOS, Floppy, IDE, e1000, AC97, UHCI)",
+            type: "trap",
+            effort: "Alto (deuda eterna)",
+            impact: "Negativo (CVEs)",
+            refs: "QEMU, VirtualBox, VMware (peso histórico)",
+            what: "Chipsets legacy, disqueteras (origen del famoso VM escape VENOM), discos IDE, placas de red NE2000/RTL8139/e1000, audio SoundBlaster/AC97, VGA Cirrus/QXL y USB 1.1/2.0.",
+            why: "Son la principal fuente histórica de CVEs de VM escape en QEMU y no aportan valor a SO modernos (Linux, Win11). Mantener solo Q35 + UEFI + VirtIO + NVMe + xHCI + HDA/HAU0.",
+            hyperion: "Recomendación unánime del panel: mantener fuera de Hyperion para siempre."
+          },
+          {
+            id: "TRAP-02",
+            name: "Stack TCP/IP/DNS/TLS User-Mode (SLiRP) Embebido Dentro del Proceso VMM",
+            type: "trap",
+            effort: "Alto",
+            impact: "Negativo (TCB)",
+            refs: "QEMU SLiRP",
+            what: "Implementar un stack completo de red, proxy HTTP/TLS o servidor DHCP dentro del mismo proceso que tiene /dev/kvm y mapea la RAM del guest.",
+            why: "Un solo bug de parsing de paquetes compromete el proceso hipervisor completo. Reemplazarlo siempre por sidecar aislado vía vhost-user-net (NET-01) o passt externo (NET-03).",
+            hyperion: "Veto absoluto de Sofía y Elena; Lucas aceptó la arquitectura sidecar."
+          },
+          {
+            id: "TRAP-03",
+            name: "Emulación de CPU por Traducción Binaria (TCG Cross-Arch)",
+            type: "trap",
+            effort: "Extremo",
+            impact: "Bajo",
+            refs: "QEMU TCG",
+            what: "Traducir instrucciones x86↔ARM↔MIPS por software sin aceleración KVM.",
+            why: "Multiplica 10x la complejidad del proyecto para un caso de uso lento donde QEMU ya existe. Hyperion debe enfocarse en virtualización hardware KVM nativa (x86-64 hoy, ARM64 mañana).",
+            hyperion: "Fuera de alcance deliberadamente."
+          },
+          {
+            id: "TRAP-04",
+            name: "Formatos de Disco Exóticos (VMDK, VHDX, VDI, DMG) y Auto-Probing Inseguro",
+            type: "trap",
+            effort: "Alto",
+            impact: "Negativo (CVEs)",
+            refs: "QEMU block drivers",
+            what: "Embeber parsers de 10 formatos propietarios dentro del VMM o adivinar formatos leyendo cabeceras sin validación estricta de backing chains.",
+            why: "Vector clásico de lectura arbitraria de archivos del host y superficie de ataque gigante. Mantener solo RAW + QCOW2 v2/v3 verificado y delegar conversiones a CLI offline o vhost-user-blk.",
+            hyperion: "Mantener el límite estricto de qcow2.dm y añadir allowlist explícita de backing files."
+          },
+          {
+            id: "TRAP-05",
+            name: "Compatibilidad CLI/QMP 1:1 con QEMU y Servidores VNC/SPICE Embebidos",
+            type: "trap",
+            effort: "Alto",
+            impact: "Negativo (Deuda)",
+            refs: "QEMU",
+            what: "Replicar cientos de flags históricos de línea de comandos de QEMU, el protocolo QMP o embeber compresión de video/TLS de VNC y SPICE dentro de Hyperion.",
+            why: "Destruye la limpieza arquitectónica de HyperionCtl y la separación con HFB0/HAU0/InfiniGPU. Si alguien necesita libvirt/QMP legacy, va en un adaptador externo.",
+            hyperion: "Conservar HyperionCtl limpio, versionado y desacoplado."
+          }
+        ]
+      }
+    ];
+
+    // State
+    const STORAGE_KEY = "hyperion-roadmap-decisions-v1";
+    let decisions = {};
+    try { decisions = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); } catch (_) { decisions = {}; }
+
+    let activeTypeFilter = "all";
+    let activeDecFilter = "all";
+    let searchQuery = "";
+    let exportFormat = "markdown";
+
+    const TYPE_META = {
+      breakthrough: { label: "🔥 Nuevo / La Rompe", cls: "badge-breakthrough" },
+      core: { label: "🧱 Paridad Core", cls: "badge-core" },
+      future: { label: "🏛️ Enterprise / Futuro", cls: "badge-future" },
+      trap: { label: "🚫 Trampa / Evitar", cls: "badge-trap" }
+    };
+
+    function saveDecisions() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(decisions)); } catch (_) {}
+      updateTallies();
+    }
+
+    function getDecision(id) {
+      return decisions[id]?.status || "unset";
+    }
+
+    function getNote(id) {
+      return decisions[id]?.note || "";
+    }
+
+    function setDecision(id, status) {
+      const prev = decisions[id] || {};
+      const nextStatus = prev.status === status ? "unset" : status;
+      decisions[id] = { ...prev, status: nextStatus };
+      if (nextStatus === "unset" && !decisions[id].note) delete decisions[id];
+      saveDecisions();
+      syncCardUI(id);
+      applyFilters();
+    }
+
+    function setNote(id, note) {
+      const prev = decisions[id] || { status: "unset" };
+      decisions[id] = { ...prev, note };
+      if (prev.status === "unset" && !note.trim()) delete decisions[id];
+      saveDecisions();
+    }
+
+    function syncCardUI(id) {
+      const card = document.querySelector(`.feat-card[data-id="${CSS.escape(id)}"]`);
+      if (!card) return;
+      const st = getDecision(id);
+      card.dataset.decision = st;
+      card.querySelectorAll(".dec-btn").forEach(btn => {
+        const val = btn.dataset.val;
+        btn.classList.remove("active-go", "active-later", "active-no");
+        btn.setAttribute("aria-pressed", String(st === val));
+        if (st === val) btn.classList.add(`active-${val}`);
+      });
+    }
+
+    function updateTallies() {
+      let go = 0, later = 0, no = 0;
+      CATEGORIES.forEach(c => c.items.forEach(item => {
+        const st = getDecision(item.id);
+        if (st === "go") go++;
+        else if (st === "later") later++;
+        else if (st === "no") no++;
+      }));
+      document.getElementById("cntGo").textContent = go;
+      document.getElementById("cntLater").textContent = later;
+      document.getElementById("cntNo").textContent = no;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    function renderCatalog() {
+      const container = document.getElementById("catalogContainer");
+      const quickNav = document.getElementById("catQuickNav");
+      let total = 0;
+
+      container.innerHTML = "";
+      quickNav.innerHTML = "";
+
+      CATEGORIES.forEach((cat, idx) => {
+        total += cat.items.length;
+
+        // Sidebar shortcut
+        const link = document.createElement("a");
+        link.href = `#${cat.id}`;
+        link.innerHTML = `<span>${cat.icon} ${escapeHtml(cat.title.replace(/^\d+\.\s*/, "").split(":")[0])}</span><span class="pill-count">${cat.items.length}</span>`;
+        quickNav.appendChild(link);
+
+        const details = document.createElement("details");
+        details.className = "cat-block";
+        details.id = cat.id;
+        details.open = idx < 3; // Open top 3 key categories by default; all searchable
+
+        const summary = document.createElement("summary");
+        summary.innerHTML = `
+          <span class="cat-summary-title">${cat.icon} ${escapeHtml(cat.title)}</span>
+          <span class="cat-summary-sub">
+            <span class="badge badge-neutral" data-cat-count="${cat.id}">${cat.items.length} ítems</span>
+          </span>
+        `;
+        details.appendChild(summary);
+
+        const body = document.createElement("div");
+        body.className = "cat-body";
+
+        const sub = document.createElement("p");
+        sub.style.cssText = "margin:8px 0 4px;font-size:0.84rem;color:var(--text-muted);";
+        sub.textContent = cat.subtitle;
+        body.appendChild(sub);
+
+        cat.items.forEach(item => {
+          const st = getDecision(item.id);
+          const note = getNote(item.id);
+          const tm = TYPE_META[item.type];
+
+          const card = document.createElement("article");
+          card.className = `feat-card type-${item.type}`;
+          card.dataset.id = item.id;
+          card.dataset.type = item.type;
+          card.dataset.decision = st;
+          card.dataset.search = `${item.id} ${item.name} ${item.what} ${item.why} ${item.refs} ${item.hyperion}`.toLowerCase();
+
+          card.innerHTML = `
+            <div class="feat-head">
+              <div class="feat-title-wrap">
+                <span class="feat-id">${escapeHtml(item.id)}</span>
+                <span class="feat-name">${escapeHtml(item.name)}</span>
+              </div>
+              <div class="feat-meta">
+                <span class="badge ${tm.cls}">${tm.label}</span>
+                <span class="badge badge-neutral">Esfuerzo: ${escapeHtml(item.effort)}</span>
+                <span class="badge badge-neutral">Impacto: ${escapeHtml(item.impact)}</span>
+              </div>
+            </div>
+            <p class="feat-desc">${escapeHtml(item.what)}</p>
+            <div class="feat-details-grid">
+              <div><b>Qué problema resuelve</b><span>${escapeHtml(item.why)}</span></div>
+              <div><b>Quién lo tiene hoy</b><span>${escapeHtml(item.refs)}</span></div>
+              <div><b>Enfoque técnico en Hyperion</b><span>${escapeHtml(item.hyperion)}</span></div>
+            </div>
+            <div class="feat-actions">
+              <div class="decision-group" role="group" aria-label="Decisión para ${escapeHtml(item.id)}">
+                <button type="button" class="dec-btn ${st === "go" ? "active-go" : ""}" data-val="go" aria-pressed="${st === "go"}">✅ Encaramos</button>
+                <button type="button" class="dec-btn ${st === "later" ? "active-later" : ""}" data-val="later" aria-pressed="${st === "later"}">⏳ Fase 2+</button>
+                <button type="button" class="dec-btn ${st === "no" ? "active-no" : ""}" data-val="no" aria-pressed="${st === "no"}">❌ Descartar</button>
+              </div>
+              <input type="text" class="note-input" placeholder="Nota opcional (ej. prioridad para Win11)..." value="${escapeHtml(note)}" aria-label="Nota para ${escapeHtml(item.id)}">
+            </div>
+          `;
+
+          card.querySelectorAll(".dec-btn").forEach(btn => {
+            btn.addEventListener("click", () => setDecision(item.id, btn.dataset.val));
+          });
+          card.querySelector(".note-input").addEventListener("input", e => setNote(item.id, e.target.value));
+          body.appendChild(card);
+        });
+
+        details.appendChild(body);
+        container.appendChild(details);
+      });
+
+      document.getElementById("navTotalCount").textContent = total;
+      updateTallies();
+      applyFilters();
+    }
+
+    function applyFilters() {
+      let visibleTotal = 0;
+      let total = 0;
+      const q = searchQuery.trim().toLowerCase();
+
+      CATEGORIES.forEach(cat => {
+        const block = document.getElementById(cat.id);
+        if (!block) return;
+        let visibleInCat = 0;
+
+        block.querySelectorAll(".feat-card").forEach(card => {
+          total++;
+          const matchesType = activeTypeFilter === "all" || card.dataset.type === activeTypeFilter;
+          const dec = card.dataset.decision || "unset";
+          const matchesDec = activeDecFilter === "all" || dec === activeDecFilter;
+          const matchesQuery = !q || card.dataset.search.includes(q);
+          const show = matchesType && matchesDec && matchesQuery;
+          card.classList.toggle("is-hidden", !show);
+          if (show) { visibleInCat++; visibleTotal++; }
+        });
+
+        block.classList.toggle("is-empty", visibleInCat === 0);
+        const pill = block.querySelector(`[data-cat-count="${cat.id}"]`);
+        if (pill) pill.textContent = `${visibleInCat}/${cat.items.length} ítems`;
+        if (q || activeTypeFilter !== "all" || activeDecFilter !== "all") {
+          if (visibleInCat > 0) block.open = true;
+        }
+      });
+
+      document.getElementById("visibleStats").textContent = `Mostrando ${visibleTotal} de ${total}`;
+      syncExpandBtn();
+    }
+
+    function syncExpandBtn() {
+      const blocks = Array.from(document.querySelectorAll(".cat-block:not(.is-empty)"));
+      const allOpen = blocks.length > 0 && blocks.every(b => b.open);
+      const btn = document.getElementById("expandAllBtn");
+      btn.setAttribute("aria-expanded", String(allOpen));
+      btn.textContent = allOpen ? "Colapsar categorías" : "Expandir todas";
+    }
+
+    // Filter bindings
+    document.getElementById("searchInput").addEventListener("input", e => {
+      searchQuery = e.target.value;
+      applyFilters();
+    });
+
+    document.querySelectorAll("[data-filter-type]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeTypeFilter = btn.dataset.filterType;
+        document.querySelectorAll("[data-filter-type]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+        applyFilters();
+      });
+    });
+
+    document.querySelectorAll("[data-filter-dec]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeDecFilter = btn.dataset.filterDec;
+        document.querySelectorAll("[data-filter-dec]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+        applyFilters();
+      });
+    });
+
+    document.getElementById("expandAllBtn").addEventListener("click", () => {
+      const blocks = Array.from(document.querySelectorAll(".cat-block:not(.is-empty)"));
+      const shouldOpen = !blocks.every(b => b.open);
+      blocks.forEach(b => { b.open = shouldOpen; });
+      syncExpandBtn();
+    });
+
+    document.getElementById("resetDecisionsBtn").addEventListener("click", () => {
+      if (!confirm("¿Limpiar todas tus marcas y notas guardadas?")) return;
+      decisions = {};
+      saveDecisions();
+      CATEGORIES.forEach(c => c.items.forEach(i => {
+        syncCardUI(i.id);
+        const inp = document.querySelector(`.feat-card[data-id="${CSS.escape(i.id)}"] .note-input`);
+        if (inp) inp.value = "";
+      }));
+      applyFilters();
+    });
+
+    // Debate Tabs
+    const tabBtns = document.querySelectorAll('[role="tab"]');
+    tabBtns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        tabBtns.forEach(b => {
+          const active = b === btn;
+          b.setAttribute("aria-selected", String(active));
+          const panel = document.getElementById(b.getAttribute("aria-controls"));
+          if (panel) panel.hidden = !active;
+        });
+      });
+    });
+
+    // Theme Toggle (Modern Web Guidance two-state meta color-scheme pattern)
+    const themeMeta = document.querySelector('meta[name="color-scheme"]');
+    document.getElementById("themeToggle").addEventListener("click", () => {
+      const sysDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const current = themeMeta.content === "dark" ? "dark" : themeMeta.content === "light" ? "light" : (sysDark ? "dark" : "light");
+      const target = current === "dark" ? "light" : "dark";
+      const sysScheme = sysDark ? "dark" : "light";
+      if (target === sysScheme) {
+        try { localStorage.removeItem("hyperion-color-scheme"); } catch (_) {}
+        themeMeta.content = "light dark";
+      } else {
+        try { localStorage.setItem("hyperion-color-scheme", target); } catch (_) {}
+        themeMeta.content = target;
+      }
+    });
+
+    // Export Modal
+    const dialog = document.getElementById("exportDialog");
+    const exportOut = document.getElementById("exportOutput");
+    const fmtBtn = document.getElementById("toggleExportFmtBtn");
+
+    function buildExportText() {
+      const groups = { go: [], later: [], no: [] };
+      CATEGORIES.forEach(cat => {
+        cat.items.forEach(item => {
+          const st = getDecision(item.id);
+          if (groups[st]) groups[st].push({ id: item.id, name: item.name, category: cat.title, note: getNote(item.id) });
+        });
+      });
+
+      if (exportFormat === "json") {
+        return JSON.stringify({ generatedAt: new Date().toISOString(), hyperionRoadmap: groups }, null, 2);
+      }
+
+      const fmtList = arr => arr.length === 0
+        ? "_(Ninguno seleccionado todavía)_\n"
+        : arr.map(x => `- **${x.id}** — ${x.name}${x.note ? ` _(Nota: ${x.note})_` : ""}`).join("\n") + "\n";
+
+      return [
+        "# Decisiones de Roadmap — Hyperion VMM",
+        "",
+        `## ✅ Encaramos (Prioridad) [${groups.go.length}]`,
+        fmtList(groups.go),
+        `## ⏳ Fase 2+ (Después) [${groups.later.length}]`,
+        fmtList(groups.later),
+        `## ❌ Descartados [${groups.no.length}]`,
+        fmtList(groups.no)
+      ].join("\n");
+    }
+
+    document.getElementById("openExportBtn").addEventListener("click", () => {
+      exportOut.value = buildExportText();
+      dialog.showModal();
+    });
+    document.getElementById("closeExportBtn").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("click", e => { if (e.target === dialog) dialog.close(); });
+
+    fmtBtn.addEventListener("click", () => {
+      exportFormat = exportFormat === "markdown" ? "json" : "markdown";
+      fmtBtn.textContent = exportFormat === "markdown" ? "Cambiar a JSON" : "Cambiar a Markdown";
+      exportOut.value = buildExportText();
+    });
+
+    document.getElementById("copyExportBtn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(exportOut.value);
+        const btn = document.getElementById("copyExportBtn");
+        const orig = btn.textContent;
+        btn.textContent = "¡Copiado!";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      } catch (_) {
+        exportOut.select();
+        document.execCommand("copy");
+      }
+    });
+
+    document.getElementById("downloadExportBtn").addEventListener("click", () => {
+      const ext = exportFormat === "json" ? "json" : "md";
+      const blob = new Blob([exportOut.value], { type: "text/plain;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `hyperion-roadmap-decisiones.${ext}`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    // Scrollspy (native scroll-target-group + IntersectionObserver fallback)
+    const supportsScrollTargetGroup = CSS.supports("scroll-target-group: auto");
+    if (supportsScrollTargetGroup) {
+      const syncAria = () => {
+        const cur = document.querySelector("#tocNav a:target-current");
+        document.querySelectorAll("#tocNav a").forEach(a => a.setAttribute("aria-current", String(a === cur)));
+      };
+      document.addEventListener("scrollend", syncAria);
+      syncAria();
+    } else {
+      const links = document.querySelectorAll("#tocNav a");
+      const sections = document.querySelectorAll("main > section[id]");
+      const obs = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting) {
+            const id = entry.target.id;
+            links.forEach(a => {
+              const active = a.getAttribute("href") === `#${id}`;
+              a.classList.toggle("target-current", active);
+              a.setAttribute("aria-current", String(active));
+            });
+          }
+        });
+      }, { rootMargin: "-35% 0px -55% 0px", threshold: 0 });
+      sections.forEach(s => obs.observe(s));
+    }
+
+    // Init
+    renderCatalog();
+  </script>
+</body>
+</html>

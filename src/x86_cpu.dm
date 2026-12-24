@@ -305,7 +305,7 @@ def next_pow2_u32(n: UInt32) -> UInt32
 end
 
 # Packs 4 ASCII bytes of a 48-byte NUL-padded CPUID brand string (0x80000002..0x80000004)
-pub def pack_brand_u32(brand: Str, word_idx: UInt64) -> UInt32
+pub def pack_brand_u32(brand: StrView, word_idx: UInt64) -> UInt32
   b = brand.as_bytes
   base = word_idx * 4_u64
   acc = 0_u32
@@ -319,7 +319,7 @@ pub def pack_brand_u32(brand: Str, word_idx: UInt64) -> UInt32
   acc
 end
 
-def make_brand_leaf(function: UInt32, brand: Str, first_word: UInt64) -> kvm_abi.KvmCpuidEntry2
+def make_brand_leaf(function: UInt32, brand: StrView, first_word: UInt64) -> kvm_abi.KvmCpuidEntry2
   make_cpuid_entry(
     function,
     0_u32,
@@ -385,7 +385,7 @@ pub def build_cpuid_with_hv_entries(
   hv: HypervConfig,
   caps: kvm.KvmCaps,
   hv_supported: Array[kvm_abi.KvmCpuidEntry2],
-  brand_string: Str = "Hyperion Virtual CPU"
+  brand_string: StrView = "Hyperion Virtual CPU"
 ) -> Array[kvm_abi.KvmCpuidEntry2]
   host_entries = sys.supported_cpuid(512_u32)
   out = Array[kvm_abi.KvmCpuidEntry2].new
@@ -688,7 +688,7 @@ pub def build_cpuid(
   topo: CpuTopology,
   hv: HypervConfig,
   caps: kvm.KvmCaps,
-  brand_string: Str = "Hyperion Virtual CPU"
+  brand_string: StrView = "Hyperion Virtual CPU"
 ) -> Array[kvm_abi.KvmCpuidEntry2]
   hv_supported = if hv.enabled then query_supported_hv_cpuid(sys.raw_fd, 64_u32) else Array[kvm_abi.KvmCpuidEntry2].new end
   build_cpuid_with_hv_entries(sys, topo, hv, caps, hv_supported, brand_string: brand_string)
@@ -700,7 +700,7 @@ pub def configure_vcpu_cpuid!(
   topo: CpuTopology,
   hv: HypervConfig,
   caps: kvm.KvmCaps,
-  brand_string: Str = "Hyperion Virtual CPU"
+  brand_string: StrView = "Hyperion Virtual CPU"
 ) -> Result[Unit, String]
   hv_supported = if hv.enabled
     from_sys = query_supported_hv_cpuid(sys.raw_fd, 64_u32)
@@ -877,7 +877,7 @@ pub def setup_smp_vcpus_for_vm(
   caps: kvm.KvmCaps,
   pin_cpus: Array[Int32] = Array[Int32].new,
   runnable_aps: Bool = false,
-  brand_string: Str = "Hyperion Virtual CPU"
+  brand_string: StrView = "Hyperion Virtual CPU"
 ) -> Result[Array[kvm.KvmVcpu], String]
   return Err("SMP vCPU count must be in 1..255") if count == 0_u32 || count > 255_u32
   if caps.max_vcpus > 0_i32 && count > caps.max_vcpus.to_u32
@@ -926,7 +926,7 @@ extend kvm.KvmVm
     caps: kvm.KvmCaps,
     pin_cpus: Array[Int32] = Array[Int32].new,
     runnable_aps: Bool = false,
-    brand_string: Str = "Hyperion Virtual CPU"
+    brand_string: StrView = "Hyperion Virtual CPU"
   ) -> Result[Array[kvm.KvmVcpu], String]
     setup_smp_vcpus_for_vm(self, sys, count, hv, caps, pin_cpus: pin_cpus, runnable_aps: runnable_aps, brand_string: brand_string)
   end

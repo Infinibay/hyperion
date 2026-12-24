@@ -663,29 +663,32 @@ end
 # Direct Linux Kernel Syscall Wrappers (Returning Value or -errno)
 # ============================================================================
 
-pub def open_rw(path: Str) -> Int32
+pub def open_rw(path: StrView) -> Int32
+  owned_path = path.to_string
   rc = trusted(reason: "POSIX open(path, O_RDWR|O_CLOEXEC, 0)") do
-    libc.c_open(path.as_cstr, O_RDWR | O_CLOEXEC, 0_i32)
+    libc.c_open(owned_path.as_cstr, O_RDWR | O_CLOEXEC, 0_i32)
   end
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
 
 # Opens an EXISTING file read/write with O_RDWR|O_CLOEXEC (NEVER O_CREAT, NEVER O_TRUNC).
 # Required for pre-initialized external shared-memory files (e.g. ivshmem BAR2).
-pub def open_existing_rw(path: Str) -> Int32
+pub def open_existing_rw(path: StrView) -> Int32
   open_rw(path)
 end
 
-pub def open_ro(path: Str) -> Int32
+pub def open_ro(path: StrView) -> Int32
+  owned_path = path.to_string
   rc = trusted(reason: "POSIX open(path, O_RDONLY|O_CLOEXEC, 0)") do
-    libc.c_open(path.as_cstr, O_RDONLY | O_CLOEXEC, 0_i32)
+    libc.c_open(owned_path.as_cstr, O_RDONLY | O_CLOEXEC, 0_i32)
   end
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
 
-pub def open_create_rw(path: Str, mode: Int32) -> Int32
+pub def open_create_rw(path: StrView, mode: Int32) -> Int32
+  owned_path = path.to_string
   rc = trusted(reason: "POSIX open(path, O_RDWR|O_CREAT|O_CLOEXEC, mode)") do
-    libc.c_open(path.as_cstr, O_RDWR | O_CREAT | O_CLOEXEC, mode)
+    libc.c_open(owned_path.as_cstr, O_RDWR | O_CREAT | O_CLOEXEC, mode)
   end
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
@@ -773,9 +776,10 @@ pub def eventfd_read(fd: Int32) -> Int64
   dst.val.to_int
 end
 
-pub def memfd_create(name: Str, size: UInt64) -> Int32
+pub def memfd_create(name: StrView, size: UInt64) -> Int32
+  owned_name = name.to_string
   fd = trusted(reason: "Linux memfd_create(name, MFD_CLOEXEC)") do
-    libc.c_memfd_create(name.as_cstr, MFD_CLOEXEC)
+    libc.c_memfd_create(owned_name.as_cstr, MFD_CLOEXEC)
   end
   return neg_errno_i32 if fd < 0_i32
   if size > 0_u64
@@ -1253,9 +1257,10 @@ end
 # Pure-Demantoid TAP, Vhost, VFIO, CPU Pinning, Unix Socket & UTC Clock
 # ============================================================================
 
-pub def tap_open(ifname: Str, vnet_hdr: Bool) -> Int32
+pub def tap_open(ifname: StrView, vnet_hdr: Bool) -> Int32
+  tun_dev = "/dev/net/tun".to_string
   fd = trusted(reason: "Open /dev/net/tun O_RDWR|O_NONBLOCK|O_CLOEXEC") do
-    libc.c_open("/dev/net/tun".as_cstr, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0_i32)
+    libc.c_open(tun_dev.as_cstr, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0_i32)
   end
   return neg_errno_i32 if fd < 0_i32
 
@@ -1462,16 +1467,18 @@ pub def umask_set(mask: UInt32) -> UInt32
   end
 end
 
-pub def chmod_path(path: Str, mode: UInt32) -> Int32
+pub def chmod_path(path: StrView, mode: UInt32) -> Int32
+  owned_path = path.to_string
   rc = trusted(reason: "POSIX chmod(path, mode)") do
-    libc.c_chmod(path.as_cstr, mode)
+    libc.c_chmod(owned_path.as_cstr, mode)
   end
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
 
-pub def chdir_path(path: Str) -> Int32
+pub def chdir_path(path: StrView) -> Int32
+  owned_path = path.to_string
   rc = trusted(reason: "POSIX chdir(path)") do
-    libc.c_chdir(path.as_cstr)
+    libc.c_chdir(owned_path.as_cstr)
   end
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
@@ -1596,14 +1603,15 @@ pub def pin_current_thread(host_cpu: Int32) -> Int32
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
 
-pub def unlink_path(path: Str) -> Int32
+pub def unlink_path(path: StrView) -> Int32
+  owned_path = path.to_string
   rc = trusted(reason: "POSIX unlink(path) removes stale Unix socket path") do
-    libc.c_unlink(path.as_cstr)
+    libc.c_unlink(owned_path.as_cstr)
   end
   if rc < 0_i32 then neg_errno_i32 else rc end
 end
 
-def build_sockaddr_un(path: Str) -> Array[UInt8]
+def build_sockaddr_un(path: StrView) -> Array[UInt8]
   # Linux struct sockaddr_un: u16 sun_family (offset 0), char sun_path[108] (offset 2). Total 110 bytes.
   sa = Array[UInt8].new
   sa.resize!(110_u64)
@@ -1618,7 +1626,7 @@ def build_sockaddr_un(path: Str) -> Array[UInt8]
   sa
 end
 
-pub def unix_connect(path: Str) -> Int32
+pub def unix_connect(path: StrView) -> Int32
   fd = trusted(reason: "POSIX socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0)") do
     libc.c_socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0_i32)
   end
@@ -1635,7 +1643,7 @@ pub def unix_connect(path: Str) -> Int32
   fd
 end
 
-pub def unix_listen(path: Str, backlog: Int32 = 8_i32) -> Int32
+pub def unix_listen(path: StrView, backlog: Int32 = 8_i32) -> Int32
   _ = unlink_path(path)
   fd = trusted(reason: "POSIX socket(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0)") do
     libc.c_socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0_i32)

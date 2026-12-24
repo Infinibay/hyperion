@@ -214,7 +214,7 @@ def encode_le64(v: UInt64) -> Array[UInt8]
   out
 end
 
-def str_to_bytes_array(s: Str) -> Array[UInt8]
+def str_to_bytes_array(s: StrView) -> Array[UInt8]
   b = s.as_bytes
   out = Array[UInt8].with_capacity(b.size)
   i = 0_u64
@@ -350,7 +350,7 @@ impl FwCfg
   end
 
   # Add or replace a named fw_cfg file (returns its assigned selector >= 0x0020)
-  pub def add_file!(name: Str, data: Array[UInt8], writable: Bool = false) -> UInt16
+  pub def add_file!(name: StrView, data: Array[UInt8], writable: Bool = false) -> UInt16
     owned_data = clone_u8_array(data)
     i = 0_u64
     while i < @files.size
@@ -379,7 +379,7 @@ impl FwCfg
     sel
   end
 
-  pub def set_file_str!(name: Str, content: Str, writable: Bool = false) -> UInt16
+  pub def set_file_str!(name: StrView, content: StrView, writable: Bool = false) -> UInt16
     add_file!(name, str_to_bytes_array(content), writable: writable)
   end
 
@@ -387,7 +387,7 @@ impl FwCfg
     set_file_str!("opt/ovmf/X-PciMmio64Mb", "#{size_mb}")
   end
 
-  pub def set_bootorder!(bootorder: Str) -> UInt16
+  pub def set_bootorder!(bootorder: StrView) -> UInt16
     set_file_str!("bootorder", bootorder)
   end
 
@@ -404,7 +404,7 @@ impl FwCfg
 
   pub def file_count -> UInt64 = @files.size
 
-  pub def file_selector(name: Str) -> Option[UInt16]
+  pub def file_selector(name: StrView) -> Option[UInt16]
     i = 0_u64
     while i < @files.size
       return Some(@files[i].selector) if @files[i].name == name
@@ -570,7 +570,7 @@ impl FwCfg
   # Drain or inspect captured OVMF debugcon output as UTF-8 String
   pub def debugcon_log -> String
     return "".to_string if @debugcon_count == 0_u64 || @debugcon_cap == 0_u64
-    sb = StringBuf.with_capacity(@debugcon_count)
+    mut sb = String.with_capacity(@debugcon_count)
     start = if @debugcon_count < @debugcon_cap
       0_u64
     else
@@ -582,7 +582,7 @@ impl FwCfg
       sb.push_byte!(@debugcon_ring[idx])
       i += 1_u64
     end
-    sb.freeze
+    sb
   end
 
   pub def debugcon_len -> UInt64 = @debugcon_count

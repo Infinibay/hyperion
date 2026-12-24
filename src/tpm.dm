@@ -681,7 +681,7 @@ impl Tpm2Crb
 
   # Connect to an external swtpm control Unix socket (`swtpm socket --ctrl type=unixio,path=...`)
   # with automatic fallback to raw TPM 2.0 Unix stream socket if peer is a data socket.
-  pub def connect_socket!(path: Str) -> Result[Unit, String]
+  pub def connect_socket!(path: StrView) -> Result[Unit, String]
     disconnect_socket!
     fd = kvm_abi.unix_connect(path)
     if fd < 0_i32

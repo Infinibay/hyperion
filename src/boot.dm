@@ -348,7 +348,7 @@ def populate_boot_params_common!(
   mut mem: memory.GuestMemory,
   kbytes: Array[UInt8],
   info: BzImageInfo,
-  cmdline: Str,
+  cmdline: StrView,
   kernel_gpa: UInt64,
   initrd_gpa: UInt64,
   initrd_size: UInt64,
@@ -420,9 +420,9 @@ end
 pub def load_linux_bzimage!(
   mut mem: memory.GuestMemory,
   mut vcpu: kvm.KvmVcpu,
-  kernel_path: Str,
-  cmdline: Str,
-  initrd_path: Str = "",
+  kernel_path: StrView,
+  cmdline: StrView,
+  initrd_path: StrView = "",
   acpi_rsdp_gpa: UInt64 = ACPI_RSDP_GPA
 ) -> Result[LinuxBootResult, String]
   kbytes = match fs.read_bytes(kernel_path)
@@ -482,8 +482,8 @@ end
 pub def load_linux_from_iso!(
   mut mem: memory.GuestMemory,
   mut vcpu: kvm.KvmVcpu,
-  iso_path: Str,
-  cmdline: Str,
+  iso_path: StrView,
+  cmdline: StrView,
   acpi_rsdp_gpa: UInt64 = ACPI_RSDP_GPA
 ) -> Result[LinuxBootResult, String]
   iso = try iso9660.Iso9660Image.open(iso_path)
@@ -537,8 +537,8 @@ pub def load_uefi_firmware!(
   mut vm: kvm.KvmVm,
   mut mem: memory.GuestMemory,
   mut vcpu: kvm.KvmVcpu,
-  code_path: Str,
-  vars_path: Str,
+  code_path: StrView,
+  vars_path: StrView,
   acpi_tables: acpi.AcpiTables,
   smbios_tables: acpi.SmbiosTables,
   mut boot_info: devices.HyperionBootInfoPort
@@ -660,7 +660,7 @@ pub def populate_fw_cfg!(
   acpi_cfg: acpi.AcpiConfig,
   smbios_tables: acpi.SmbiosTables,
   pci_mmio64_mb: UInt64 = 65536_u64,
-  bootorder: Str = ""
+  bootorder: StrView = ""
 )
   fw.set_cpus!(acpi_cfg.vcpu_count, acpi_cfg.vcpu_count)
   fw.set_ram_size!(low_ram)
@@ -696,15 +696,15 @@ pub def load_uefi_with_pflash!(
   mut vm: kvm.KvmVm,
   mut mem: memory.GuestMemory,
   mut vcpu: kvm.KvmVcpu,
-  code_path: Str,
-  vars_path: Str,
+  code_path: StrView,
+  vars_path: StrView,
   acpi_cfg: acpi.AcpiConfig,
   acpi_tables: acpi.AcpiTables,
   smbios_tables: acpi.SmbiosTables,
   mut fw_cfg: firmware.FwCfg,
   mut boot_info: devices.HyperionBootInfoPort,
   pci_mmio64_mb: UInt64 = 65536_u64,
-  bootorder: Str = "",
+  bootorder: StrView = "",
   vars_read_only: Bool = false
 ) -> Result[UefiPflashLoadResult, String]
   code_bytes = match fs.read_bytes(code_path)

@@ -370,7 +370,7 @@ def read_be32(buf: Array[UInt8], off: UInt64) -> UInt32
 end
 
 # Write an ATA word-swapped ASCII string padded with spaces into a 512B IDENTIFY buffer
-def ata_put_string!(mut buf: Array[UInt8], word_off: UInt64, word_count: UInt64, text: Str)
+def ata_put_string!(mut buf: Array[UInt8], word_off: UInt64, word_count: UInt64, text: StrView)
   bytes = text.as_bytes
   total_chars = word_count * 2_u64
   w = 0_u64
@@ -405,7 +405,7 @@ def ata_finalize_identify_checksum!(mut buf: Array[UInt8])
   buf[511] = ((256_u32 - sum) & 0xFF_u32).to_u8
 end
 
-def put_ascii_padded!(mut buf: Array[UInt8], off: UInt64, len: UInt64, text: Str)
+def put_ascii_padded!(mut buf: Array[UInt8], off: UInt64, len: UInt64, text: StrView)
   bytes = text.as_bytes
   i = 0_u64
   while i < len && off + i < buf.size
@@ -665,7 +665,7 @@ impl AhciController
   end
 
   # Attach a SATA disk image (raw or QCOW2 v2/v3 with backing chain) to port 0..3
-  pub def attach_disk!(port_idx: UInt32, path: Str, readonly: Bool = false) -> Result[Unit, String]
+  pub def attach_disk!(port_idx: UInt32, path: StrView, readonly: Bool = false) -> Result[Unit, String]
     p_u64 = port_idx.to_u64
     return Err("AHCI port #{port_idx} out of range (0..3)") unless ahci_port_valid?(p_u64)
     return Err("AHCI port #{port_idx}: empty disk path") if path.empty?
@@ -692,7 +692,7 @@ impl AhciController
   end
 
   # Attach an ATAPI CD-ROM drive (with optional ISO/raw/qcow2 image; empty path = empty tray)
-  pub def attach_cdrom!(port_idx: UInt32, path: Str) -> Result[Unit, String]
+  pub def attach_cdrom!(port_idx: UInt32, path: StrView) -> Result[Unit, String]
     p_u64 = port_idx.to_u64
     return Err("AHCI port #{port_idx} out of range (0..3)") unless ahci_port_valid?(p_u64)
 
@@ -751,7 +751,7 @@ impl AhciController
   end
 
   # Dynamically insert an ISO/image into an ATAPI CD-ROM port (for HyperionCtl vm.media_insert)
-  pub def insert_port!(port_idx: UInt32, path: Str) -> Result[Unit, String]
+  pub def insert_port!(port_idx: UInt32, path: StrView) -> Result[Unit, String]
     p_u64 = port_idx.to_u64
     return Err("AHCI port #{port_idx} out of range (0..3)") unless ahci_port_valid?(p_u64)
     if !@ports[p_u64].is_atapi?

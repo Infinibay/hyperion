@@ -143,7 +143,7 @@ def push_u64!(mut buf: Array[UInt8], v: UInt64)
   push_u32!(mut buf, ((v >> 32_u64) & 0xFFFFFFFF_u64).to_u32)
 end
 
-def push_str_fixed!(mut buf: Array[UInt8], s: Str, width: UInt64, pad: UInt8 = 0x20_u8)
+def push_str_fixed!(mut buf: Array[UInt8], s: StrView, width: UInt64, pad: UInt8 = 0x20_u8)
   b = s.as_bytes
   i = 0_u64
   while i < width
@@ -156,7 +156,7 @@ def push_str_fixed!(mut buf: Array[UInt8], s: Str, width: UInt64, pad: UInt8 = 0
   end
 end
 
-def push_cstr!(mut buf: Array[UInt8], s: Str)
+def push_cstr!(mut buf: Array[UInt8], s: StrView)
   b = s.as_bytes
   i = 0_u64
   while i < b.size
@@ -220,7 +220,7 @@ def push_gas!(mut buf: Array[UInt8], space_id: UInt8, bit_width: UInt8, bit_offs
   push_u64!(mut buf, addr)
 end
 
-def begin_acpi_header(sig: Str, rev: UInt8) -> Array[UInt8]
+def begin_acpi_header(sig: StrView, rev: UInt8) -> Array[UInt8]
   t = Array[UInt8].new
   push_str_fixed!(mut t, sig, 4_u64, 0x20_u8)
   push_u32!(mut t, 0_u32)                      # Length (patched on finalize)
@@ -278,11 +278,11 @@ def aml_wrap_ext_op(ext_op: UInt8, payload: Array[UInt8]) -> Array[UInt8]
   out
 end
 
-def aml_name_seg!(mut out: Array[UInt8], seg: Str)
+def aml_name_seg!(mut out: Array[UInt8], seg: StrView)
   push_str_fixed!(mut out, seg, 4_u64, 0x5F_u8)
 end
 
-def aml_name_int!(mut out: Array[UInt8], name: Str, val: UInt32)
+def aml_name_int!(mut out: Array[UInt8], name: StrView, val: UInt32)
   out.push!(0x08_u8) # NameOp
   aml_name_seg!(mut out, name)
   if val == 0_u32
@@ -301,7 +301,7 @@ def aml_name_int!(mut out: Array[UInt8], name: Str, val: UInt32)
   end
 end
 
-def aml_name_str!(mut out: Array[UInt8], name: Str, s: Str)
+def aml_name_str!(mut out: Array[UInt8], name: StrView, s: StrView)
   out.push!(0x08_u8) # NameOp
   aml_name_seg!(mut out, name)
   out.push!(0x0D_u8) # StringPrefix
@@ -830,7 +830,7 @@ pub struct AcpiFwCfgBlobs
   table_loader: Array[UInt8]
 end
 
-def push_linker_name!(mut buf: Array[UInt8], name: Str)
+def push_linker_name!(mut buf: Array[UInt8], name: StrView)
   b = name.as_bytes
   i = 0_u64
   while i < 56_u64
@@ -843,7 +843,7 @@ def push_linker_name!(mut buf: Array[UInt8], name: Str)
   end
 end
 
-def push_linker_allocate!(mut loader: Array[UInt8], file: Str, align: UInt32, zone: UInt8)
+def push_linker_allocate!(mut loader: Array[UInt8], file: StrView, align: UInt32, zone: UInt8)
   push_u32!(mut loader, BIOS_LINKER_CMD_ALLOCATE)
   push_linker_name!(mut loader, file)
   push_u32!(mut loader, align)
@@ -851,7 +851,7 @@ def push_linker_allocate!(mut loader: Array[UInt8], file: Str, align: UInt32, zo
   push_zeros!(mut loader, 63_u64)
 end
 
-def push_linker_add_pointer!(mut loader: Array[UInt8], dest_file: Str, src_file: Str, offset: UInt32, size: UInt8)
+def push_linker_add_pointer!(mut loader: Array[UInt8], dest_file: StrView, src_file: StrView, offset: UInt32, size: UInt8)
   push_u32!(mut loader, BIOS_LINKER_CMD_ADD_POINTER)
   push_linker_name!(mut loader, dest_file)
   push_linker_name!(mut loader, src_file)
@@ -860,7 +860,7 @@ def push_linker_add_pointer!(mut loader: Array[UInt8], dest_file: Str, src_file:
   push_zeros!(mut loader, 7_u64)
 end
 
-def push_linker_add_checksum!(mut loader: Array[UInt8], file: Str, offset: UInt32, start: UInt32, length: UInt32)
+def push_linker_add_checksum!(mut loader: Array[UInt8], file: StrView, offset: UInt32, start: UInt32, length: UInt32)
   push_u32!(mut loader, BIOS_LINKER_CMD_ADD_CHECKSUM)
   push_linker_name!(mut loader, file)
   push_u32!(mut loader, offset)
@@ -1131,7 +1131,7 @@ def hex_nibble(ch: UInt8) -> Int32
   end
 end
 
-def parse_uuid_bytes(uuid_str: Str) -> Array[UInt8]
+def parse_uuid_bytes(uuid_str: StrView) -> Array[UInt8]
   out = Array[UInt8].new
   out.resize!(16_u64)
   b = uuid_str.as_bytes
@@ -1173,7 +1173,7 @@ pub struct SmbiosConfig
 end
 
 impl SmbiosConfig
-  pub def standard(vm_uuid: Str, product_name: Str, vcpu_count: UInt32, ram_mib: UInt64) -> SmbiosConfig
+  pub def standard(vm_uuid: StrView, product_name: StrView, vcpu_count: UInt32, ram_mib: UInt64) -> SmbiosConfig
     SmbiosConfig.new(
       vm_uuid: vm_uuid.to_string,
       product_name: product_name.to_string,

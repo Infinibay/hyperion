@@ -19,8 +19,8 @@ import devices
 # Protocol Constants
 # ============================================================================
 
-pub const HYPERIONCTL_PROTOCOL: Str = "hyperionctl/1.0"
-pub const HYPERION_VERSION: Str = "0.2.0"
+pub const HYPERIONCTL_PROTOCOL: StrView = "hyperionctl/1.0"
+pub const HYPERION_VERSION: StrView = "0.2.0"
 
 # ============================================================================
 # Formally Verified Sizing & Clamping Kernels (`dm verify`)
@@ -88,6 +88,10 @@ pub enum HyperionCtlCommand =
   VmAudioInfo |
   VmShmInfo |
   VmStats |
+  VmMetrics |
+  VmConsoleTail |
+  VmSnapshot(String, String) |
+  VmHyperbusInfo |
   VmInjectInput(InputCmdParams)
 
 pub struct HyperionCtlRequest
@@ -106,7 +110,7 @@ pub struct HyperionCtlResponse
 end
 
 impl HyperionCtlResponse
-  pub def success(id: Str, payload_json: Str, emit_event: Str = "", emit_event_data: Str = "{}") -> HyperionCtlResponse
+  pub def success(id: StrView, payload_json: StrView, emit_event: StrView = "", emit_event_data: StrView = "{}") -> HyperionCtlResponse
     HyperionCtlResponse.new(
       id: id.to_string,
       ok: true,
@@ -118,7 +122,7 @@ impl HyperionCtlResponse
     )
   end
 
-  pub def failure(id: Str, msg: Str) -> HyperionCtlResponse
+  pub def failure(id: StrView, msg: StrView) -> HyperionCtlResponse
     HyperionCtlResponse.new(
       id: id.to_string,
       ok: false,
@@ -144,7 +148,7 @@ impl HyperionCtlResponse
   end
 end
 
-pub def format_ctl_event(event_name: Str, data_json: Str = "{}") -> String
+pub def format_ctl_event(event_name: StrView, data_json: StrView = "{}") -> String
   jb = json.JsonBuilder.object
   jb.kv_str!("protocol", HYPERIONCTL_PROTOCOL)
   jb.kv_str!("event", event_name)
@@ -153,14 +157,14 @@ pub def format_ctl_event(event_name: Str, data_json: Str = "{}") -> String
   jb.finish_object!
 end
 
-pub def format_hello_event(vm_id: Str) -> String
+pub def format_hello_event(vm_id: StrView) -> String
   db = json.JsonBuilder.object
   db.kv_str!("version", HYPERION_VERSION)
   db.kv_str!("vm_id", vm_id)
   format_ctl_event("HELLO", db.finish_object!)
 end
 
-pub def parse_hyperionctl_request(raw: Str) -> Result[HyperionCtlRequest, String]
+pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, String]
   if !json.valid?(raw)
     return Err("invalid HyperionCtl JSON frame")
   end
@@ -276,6 +280,19 @@ pub def parse_hyperionctl_request(raw: Str) -> Result[HyperionCtlRequest, String
       dx: dx,
       dy: dy
     ))
+  elsif op == "vm.metrics"
+    HyperionCtlCommand::VmMetrics
+  elsif op == "vm.console_tail"
+    HyperionCtlCommand::VmConsoleTail
+  elsif op == "vm.snapshot"
+    sid = json.get_str(raw, "snap_id") ?? (json.get_str(raw, "snapshot_id") ?? "snap-live")
+    spath = json.get_str(raw, "path") ?? ""
+    if spath.empty?
+      return Err("vm.snapshot requires non-empty 'path'")
+    end
+    HyperionCtlCommand::VmSnapshot(sid.to_string, spath.to_string)
+  elsif op == "vm.hyperbus_info"
+    HyperionCtlCommand::VmHyperbusInfo
   else
     return Err("unknown HyperionCtl op '#{op}'")
   end
@@ -589,6 +606,48 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       jb.kv_i64!("mem_slots", vm.mem.slot_count.to_int)
       HyperionCtlResponse.success(req.id, jb.finish_object!)
 
+    when HyperionCtlCommand::VmMetrics
+      prom = vm.exit_profiler.export_prometheus(vm.config.vm_id)
+      jb = json.JsonBuilder.object
+      jb.kv_str!("vm_id", vm.config.vm_id)
+      jb.kv_i64!("total_exits", vm.exit_profiler.total_exits.to_int)
+      jb.kv_i64!("total_latency_ns", vm.exit_profiler.total_latency_ns.to_int)
+      jb.kv_i64!("max_latency_ns", vm.exit_profiler.max_latency_ns.to_int)
+      jb.kv_str!("prometheus", prom)
+      HyperionCtlResponse.success(req.id, jb.finish_object!)
+
+    when HyperionCtlCommand::VmConsoleTail
+      snap_text = vm.boot_ring.snapshot_string
+      jb = json.JsonBuilder.object
+      jb.kv_i64!("len", vm.boot_ring.len.to_int)
+      jb.kv_i64!("overwritten_bytes", vm.boot_ring.overwritten_bytes.to_int)
+      jb.kv_str!("text", snap_text)
+      HyperionCtlResponse.success(req.id, jb.finish_object!)
+
+    when HyperionCtlCommand::VmSnapshot(snap_id, out_path)
+      match vm.capture_live_snapshot!(snap_id, out_path)
+        when Ok(payload)
+          HyperionCtlResponse.success(req.id, payload, "SNAPSHOT_SAVED", payload)
+        when Err(e)
+          HyperionCtlResponse.failure(req.id, e)
+      end
+
+    when HyperionCtlCommand::VmHyperbusInfo
+      jb = json.JsonBuilder.object
+      jb.kv_bool!("enabled", vm.hbus_active?)
+      if vm.hbus_active?
+        seq = match vm.publish_live_telemetry!
+          when Ok(s) then s
+          when Err(_) then 0_u64
+        end
+        jb.kv_i64!("fd", vm.hbus_raw_fd.to_int)
+        jb.kv_i64!("base_addr", vm.hbus_regions[0].base_addr.to_int)
+        jb.kv_i64!("session_epoch", vm.hbus_regions[0].layout.session_epoch.to_int)
+        jb.kv_i64!("total_bytes", vm.hbus_regions[0].layout.total_bytes.to_int)
+        jb.kv_i64!("telemetry_seq", seq.to_int)
+      end
+      HyperionCtlResponse.success(req.id, jb.finish_object!)
+
     when HyperionCtlCommand::VmInjectInput(p)
       if p.kind == "abs_pointer"
         if p.has_abs
@@ -616,7 +675,7 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
   end
 end
 
-pub def handle_hyperionctl_json!(mut vm: vmm.VirtualMachine, raw_json: Str) -> String
+pub def handle_hyperionctl_json!(mut vm: vmm.VirtualMachine, raw_json: StrView) -> String
   match parse_hyperionctl_request(raw_json)
     when Ok(req)
       resp = dispatch_hyperionctl!(mut vm, req)
@@ -647,7 +706,7 @@ impl Drop for HyperionCtlServer
 end
 
 impl HyperionCtlServer
-  pub def bind(socket_path: Str, backlog: Int32 = 16_i32, vm_id: Str = "") -> Result[HyperionCtlServer, String]
+  pub def bind(socket_path: StrView, backlog: Int32 = 16_i32, vm_id: StrView = "") -> Result[HyperionCtlServer, String]
     fd = kvm_abi.unix_listen(socket_path, backlog)
     if fd < 0_i32
       return Err("failed to bind HyperionCtl socket '#{socket_path}' (rc=#{fd})")
@@ -674,7 +733,7 @@ impl HyperionCtlServer
     @client_fds[idx]
   end
 
-  pub def accept_pending!(vm_id: Str)
+  pub def accept_pending!(vm_id: StrView)
     return if @listen_fd < 0_i32
     effective_id = if !vm_id.empty? then vm_id else @vm_id end
     tries = 0_u64
@@ -693,7 +752,7 @@ impl HyperionCtlServer
     end
   end
 
-  pub def broadcast_event!(event_name: Str, data_json: Str = "{}")
+  pub def broadcast_event!(event_name: StrView, data_json: StrView = "{}")
     return if @client_fds.size == 0_u64 || event_name.empty?
     wire = "#{format_ctl_event(event_name, data_json)}\n"
     keep_fds = Array[Int32].new
@@ -742,13 +801,13 @@ impl HyperionCtlServer
   end
 
   def bytes_to_string(data: Array[UInt8]) -> String
-    sb = StringBuf.new
+    mut sb = String.new
     i = 0_u64
     while i < data.size
       sb.push_byte!(data[i])
       i += 1_u64
     end
-    sb.freeze
+    sb
   end
 
   # Polls listener + all connected clients once (non-blocking), serving complete NDJSON lines.
@@ -769,10 +828,10 @@ impl HyperionCtlServer
       match kvm_abi.fd_read_nonblock(cfd, 4096_u64)
         when Ok(chunk)
           if chunk.size > 0_u64
-            sb = StringBuf.new
+            mut sb = String.new
             sb << buf
             sb << bytes_to_string(chunk)
-            buf = sb.freeze
+            buf = sb
           end
         when Err(_)
           alive = false
@@ -865,7 +924,7 @@ impl Drop for HyperionCtlClient
 end
 
 impl HyperionCtlClient
-  pub def connect(socket_path: Str) -> Result[HyperionCtlClient, String]
+  pub def connect(socket_path: StrView) -> Result[HyperionCtlClient, String]
     fd = kvm_abi.unix_connect(socket_path)
     if fd < 0_i32
       return Err("failed to connect HyperionCtl client to '#{socket_path}' (rc=#{fd})")
@@ -873,7 +932,7 @@ impl HyperionCtlClient
     Ok(HyperionCtlClient.new(fd: fd, rx_buf: "".to_string))
   end
 
-  pub def send_line!(json_req: Str) -> Result[Unit, String]
+  pub def send_line!(json_req: StrView) -> Result[Unit, String]
     return Err("HyperionCtlClient is closed") if @fd < 0_i32
     wire = "#{json_req}\n"
     rc = kvm_abi.fd_write_all(@fd, wire.as_bytes)
@@ -902,14 +961,14 @@ impl HyperionCtlClient
       match kvm_abi.fd_read_nonblock(@fd, 4096_u64)
         when Ok(chunk)
           if chunk.size > 0_u64
-            sb = StringBuf.new
+            mut sb = String.new
             sb << @rx_buf
             ci = 0_u64
             while ci < chunk.size
               sb.push_byte!(chunk[ci])
               ci += 1_u64
             end
-            @rx_buf = sb.freeze
+            @rx_buf = sb
           end
         when Err(code)
           return Err("HyperionCtlClient read closed/failed (code=#{code})")
@@ -1057,7 +1116,7 @@ def hex_nibble(b: UInt8) -> Int32
   end
 end
 
-pub def parse_mac_address(mac_str: Str) -> Array[UInt8]
+pub def parse_mac_address(mac_str: StrView) -> Array[UInt8]
   out = Array[UInt8].new
   b = mac_str.as_bytes
   i = 0_u64
@@ -1081,19 +1140,19 @@ pub def parse_mac_address(mac_str: Str) -> Array[UInt8]
   out
 end
 
-def parse_json_str_elem(elem_raw: Str) -> Option[String]
+def parse_json_str_elem(elem_raw: StrView) -> Option[String]
   wrapped = "{\"v\":#{elem_raw}}"
   json.get_str(wrapped, "v")
 end
 
-def parse_json_i64_elem(elem_raw: Str) -> Option[Int64]
+def parse_json_i64_elem(elem_raw: StrView) -> Option[Int64]
   wrapped = "{\"v\":#{elem_raw}}"
   json.get_i64(wrapped, "v")
 end
 
 impl VmSpec
   pub def new_default(
-    name: Str = "hyperion-vm",
+    name: StrView = "hyperion-vm",
     cpu_cores: UInt32 = 2_u32,
     ram_mb: UInt64 = 1024_u64
   ) -> VmSpec
@@ -1386,7 +1445,7 @@ impl VmSpec
     jb.finish_object!
   end
 
-  pub def from_json(raw: Str) -> Result[VmSpec, String]
+  pub def from_json(raw: StrView) -> Result[VmSpec, String]
     if !json.valid?(raw)
       return Err("invalid VmSpec JSON")
     end
