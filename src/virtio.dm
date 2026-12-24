@@ -1721,6 +1721,61 @@ impl VirtioNet
     ok
   end
 
+  # Delivers a kernel TAP frame that ALREADY begins with a 12-byte virtio_net_hdr_v1 (`IFF_VNET_HDR` + `TUNSETVNETHDRSZ(12)`),
+  # preserving offload fields [0..10] while setting exact `num_buffers` at [10..12] and supporting multi-buffer `MRG_RXBUF`.
+  def deliver_rx_vnet_hdr!(mem: VirtioMemSpan, rx_q: UInt64, pkt_ptr: RawPtr, total_len: UInt64) -> Bool
+    return false if rx_q >= @transport.queues.size || total_len < VIRTIO_NET_HDR_SIZE
+    first_chain = @transport.queues[rx_q].pop_avail!(mem) or return false
+
+    mrg_rxbuf = @transport.feature_negotiated?(VIRTIO_NET_F_MRG_RXBUF)
+    pkt = Array[UInt8].new
+    pkt.resize!(total_len)
+    kvm_abi.mem_copy(pkt.as_mut_ptr, 0_u64, pkt_ptr, 0_u64, total_len)
+
+    first_cap = first_chain.writable_len
+    if !mrg_rxbuf || first_cap >= total_len
+      num_bufs: UInt16 = if mrg_rxbuf then 1_u16 else 0_u16 end
+      pkt[10] = (num_bufs & 0xFF_u16).to_u8
+      pkt[11] = ((num_bufs >> 8_u16) & 0xFF_u16).to_u8
+      written = first_chain.write_all(mem, pkt)
+      _ = @transport.queues[rx_q].push_used!(mem, first_chain.head_idx, written)
+      @rx_packets += 1_u64
+      @rx_bytes += written.to_u64
+      return true
+    end
+
+    chains = Array[VirtqChain].new
+    chains.push!(take first_chain)
+    total_cap = first_cap
+    while total_cap < total_len
+      next_opt = @transport.queues[rx_q].pop_avail!(mem)
+      break if next_opt.none?
+      nc = next_opt.unwrap
+      total_cap += nc.writable_len
+      chains.push!(take nc)
+    end
+
+    num_bufs = chains.size.to_u16
+    pkt[10] = (num_bufs & 0xFF_u16).to_u8
+    pkt[11] = ((num_bufs >> 8_u16) & 0xFF_u16).to_u8
+
+    off = 0_u64
+    total_written = 0_u64
+    ci = 0_u64
+    while ci < chains.size
+      rem = if off < total_len then total_len - off else 0_u64 end
+      w = chains[ci].write_slice_from(mem, pkt, off, rem)
+      _ = @transport.queues[rx_q].push_used!(mem, chains[ci].head_idx, w)
+      off += w.to_u64
+      total_written += w.to_u64
+      ci += 1_u64
+    end
+
+    @rx_packets += 1_u64
+    @rx_bytes += total_written
+    true
+  end
+
   # Non-blocking poll of TAP fd using pre-allocated @rx_scratch buffer (zero heap alloc per poll).
   # Evaluates inbound VmNetPipeline (Conntrack + RX Quota/BW) before delivering into guest RX virtqueue.
   pub def poll_rx_count!(mem: VirtioMemSpan, pair_idx: UInt16 = 0_u16) -> UInt32
@@ -1751,14 +1806,9 @@ impl VirtioNet
             next
           end
         end
-        chain = @transport.queues[rx_q].pop_avail!(mem) or break
-        pkt = Array[UInt8].new
-        pkt.resize!(n_u64)
-        kvm_abi.mem_copy(pkt.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, 0_u64, n_u64)
-        written = chain.write_all(mem, pkt)
-        _ = @transport.queues[rx_q].push_used!(mem, chain.head_idx, written)
-        @rx_packets += 1_u64
-        @rx_bytes += written.to_u64
+        if !deliver_rx_vnet_hdr!(mem, rx_q, @rx_scratch.as_ptr, n_u64)
+          break
+        end
         received += 1_u32
       else
         n_u64 = n.to_u64
