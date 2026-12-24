@@ -109,7 +109,7 @@ Measured live on AMD Threadripper PRO 3975WX + NVIDIA RTX A5000 comparing bare-m
 | **CPU 1-Thread** (`openssl sha256 16K`) | `2,045 MB/s` | `2,007 MB/s` | **98.1%** |
 | **CPU 8-Thread** (`openssl sha256 16K`) | `15,888 MB/s` | `15,543 MB/s` | **97.8%** |
 | **RAM Bandwidth** (`256 MiB × 20 memcpy`) | `2.00 GB/s` | `2.25 GB/s` | **~99–100%** |
-| **Disk Seq Write** (`256 MiB O_DIRECT`, QCOW2) | `1.6 GB/s` | `1.8 GB/s` | **~95–100%** *(burst)* |
+| **Disk Seq Write** (`256 MiB O_DIRECT`, HDI v1) | `1.6 GB/s` | **`2.7 GB/s`** | **+50% vs QCOW2** *(11 GB/s read, live `fstrim`)* |
 | **3D GPU (Helios Vulkan/Zink)** (`glxgears`) | RTX A5000 | **`1,424.5 FPS`** | **~85–95%** *(GPU-bound)* |
 | **UEFI 2-vCPU Cold Startup** (OVMF + `--sandbox`) | — | **`13.0 ms`** *(3-run median)* | Zero-copy `pread` boot |
 | **MicroVM Cold Boot** (64-bit guest → COM1) | — | **`23.91 ms`** | `VmConfig.microvm` |

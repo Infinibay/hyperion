@@ -25,7 +25,9 @@ Reproducible performance measurements comparing **bare-metal Linux** against a l
 | **CPU Single-Thread** (`openssl speed -evp sha256`, 16 KiB) | `2,045 MB/s` | `2,007 MB/s` | **98.1%** | Native KVM execution, near physical ceiling |
 | **CPU Multi-Thread (8T)** (`openssl speed -multi 8 -evp sha256`, 16 KiB) | `15,888 MB/s` | `15,543 MB/s` | **97.8%** | Dedicated OS pthreads per vCPU |
 | **RAM Bandwidth** (256 MiB × 20 `memcpy`) | `2.00 GB/s` | `2.25 GB/s` | **~99–100%** | Within host boost/scheduling variance |
-| **Disk Seq Write** (`256 MiB O_DIRECT`) | `1.6 GB/s` | `1.8 GB/s` | **~95–100%** *(burst)* | Pure-Demantoid QCOW2 v3 (`cache=writeback`) over VirtIO-Blk |
+| **Disk Seq Write** (`256 MiB O_DIRECT`, `bs=1M`) | `1.6 GB/s` | **`2.7 GB/s`** *(HDI v1)* / `1.8 GB/s` *(QCOW2)* | **~100%+** *(burst)* | Pure-Demantoid **HDI v1** (`+50%` vs QCOW2) over VirtIO-Blk |
+| **Disk Seq Read** (`256 MiB O_DIRECT`, `bs=1M`) | — | **`11.0 GB/s`** *(HDI v1)* | — | Zero-translation 1:1 HDI data plane (live Ubuntu 26.04 guest) |
+| **Disk 4K Write** (`2,048 × 4K O_DIRECT`) | — | **`2.8 GB/s`** *(HDI v1)* | — | Zero 64K cluster RMW; live `fstrim` reclaimed `2.7 GiB` (`11 GiB → 8.3 GiB`) via `PUNCH_HOLE` |
 | **3D GPU (Zink OpenGL → Helios Vulkan 1.3)** (`glxgears`, `vblank_mode=0`) | Native RTX A5000 | **`1,424.5 FPS`** | **~85–95%** *(GPU-bound)* | `Infinibay Helios (NVIDIA RTX A5000)`, `COHERENT_SHM` |
 | **UEFI 2-vCPU Cold Startup** (OVMF + HyperBus + `--sandbox` → `HyperionCtl` ready) | — | **`13.0 ms`** *(12.8–14.9 ms, 3 runs)* | — | Zero-copy `pread_fd` OVMF load, `-O3 lto=full` |
 | **MicroVM Cold Boot** (`VmConfig.microvm`, 64-bit guest → first COM1) | — | **`23.91 ms`** *(3/3 PASS)* | — | `spec/cold_boot_snapshot_restore_spec.dm` |
