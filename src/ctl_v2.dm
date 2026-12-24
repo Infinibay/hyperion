@@ -13,6 +13,7 @@ module HyperionCtlV2
 import std.io.fs as fs
 import std.io
 import qcow2
+import hdi
 
 # Minimal zero-dependency JSON helpers (keeps module self-contained & fast to verify)
 def json_valid_object?(raw: StrView) -> Bool
@@ -309,7 +310,7 @@ end
 # CTL-03: Native `hyperion img` QCOW2 / RAW Real On-Disk Image Management
 # ============================================================================
 
-pub enum DiskImageFormat = ImgRaw | ImgQcow2
+pub enum DiskImageFormat = ImgRaw | ImgQcow2 | ImgHdi
 
 pub struct ImageSnapshot
   id: UInt32
@@ -482,6 +483,21 @@ impl ManagedDiskImage
           snapshots: Array[ImageSnapshot].new,
           dirty_clusters: 0_u64
         ))
+      when DiskImageFormat::ImgHdi
+        mut img = try hdi.HdiImage.create(path, virtual_size, backing_file)
+        vsize = img.virtual_size
+        alloc_b = img.allocated_bytes
+        img.close!
+        Ok(ManagedDiskImage.new(
+          path: path.to_string,
+          format: DiskImageFormat::ImgHdi,
+          virtual_size: vsize,
+          allocated_clusters: (alloc_b + 65535_u64) / 65536_u64,
+          cluster_size: hdi.HDI_DEFAULT_CBT_GRANULARITY.to_u64,
+          backing_file: backing_file.to_string,
+          snapshots: Array[ImageSnapshot].new,
+          dirty_clusters: 0_u64
+        ))
     end
   end
 
@@ -500,6 +516,25 @@ impl ManagedDiskImage
     end
     mut hdr = Array[UInt8].new
     _ = f.read!(mut hdr, 512)
+    if hdi.HdiImage.is_hdi_file?(path)
+      mut himg = try hdi.HdiImage.open(path, true)
+      vsize = himg.virtual_size
+      alloc_b = himg.allocated_bytes
+      dirty_b = himg.cbt_dirty_block_count
+      backing = himg.sb.backing_path.to_string
+      cbt_g = himg.sb.cbt_granularity.to_u64
+      himg.close!
+      return Ok(ManagedDiskImage.new(
+        path: path.to_string,
+        format: DiskImageFormat::ImgHdi,
+        virtual_size: vsize,
+        allocated_clusters: (alloc_b + cbt_g - 1_u64) / cbt_g,
+        cluster_size: cbt_g,
+        backing_file: backing,
+        snapshots: Array[ImageSnapshot].new,
+        dirty_clusters: dirty_b
+      ))
+    end
     if hdr.size >= 104_u64 && hdr[0] == 0x51_u8 && hdr[1] == 0x46_u8 && hdr[2] == 0x49_u8 && hdr[3] == 0xFB_u8
       ver = img_be_u32(hdr, 4_u64)
       return Err("unsupported QCOW2 version #{ver}") if ver != 2_u32 && ver != 3_u32
@@ -546,6 +581,7 @@ impl ManagedDiskImage
     fmt = match @format
       when DiskImageFormat::ImgQcow2 then "qcow2"
       when DiskImageFormat::ImgRaw   then "raw"
+      when DiskImageFormat::ImgHdi   then "hdi"
     end
     "{\"path\":\"#{@path}\",\"format\":\"#{fmt}\",\"virtual_size\":#{@virtual_size},\"cluster_size\":#{@cluster_size},\"allocated_clusters\":#{@allocated_clusters},\"backing_file\":\"#{@backing_file}\",\"snapshot_count\":#{@snapshots.size}}"
   end
@@ -605,6 +641,10 @@ impl ManagedDiskImage
           return Err("failed to write resized qcow2 header")
         end
         _ = f.flush!
+      when DiskImageFormat::ImgHdi
+        mut himg = try hdi.HdiImage.open(@path, false)
+        try himg.resize!(new_size)
+        himg.close!
     end
     @virtual_size = new_size
     Ok(Unit)
@@ -613,6 +653,15 @@ impl ManagedDiskImage
   pub def create_snapshot!(name: StrView) -> Result[UInt32, String]
     return Err("RAW images do not support internal snapshots") if @format == DiskImageFormat::ImgRaw
     return Err("snapshot name cannot be empty") if name.empty?
+    if @format == DiskImageFormat::ImgHdi
+      mut himg = try hdi.HdiImage.open(@path, false)
+      snap = try himg.snapshot_to!(name)
+      himg.close!
+      @snapshots.push!(ImageSnapshot.new(
+        id: snap.id, name: snap.name, virtual_size: snap.virtual_size, created_ms: snap.created_ms
+      ))
+      return Ok(snap.id)
+    end
     sid = (@snapshots.size + 1_u64).to_u32
     @snapshots.push!(ImageSnapshot.new(
       id: sid, name: name.to_string, virtual_size: @virtual_size, created_ms: Clock.now_ms
@@ -657,6 +706,17 @@ impl ManagedDiskImage
   end
 
   pub def compact! -> UInt64
+    if @format == DiskImageFormat::ImgHdi
+      match hdi.HdiImage.open(@path, false)
+        when Ok(h)
+          mut himg = h
+          reclaimed = himg.compact_zero_blocks!
+          himg.close!
+          return reclaimed
+        when Err(_)
+          return 0_u64
+      end
+    end
     reclaimed = @dirty_clusters
     if @allocated_clusters >= reclaimed
       @allocated_clusters -= reclaimed
@@ -680,19 +740,10 @@ impl ManagedDiskImage
     while off < @virtual_size
       rem = @virtual_size - off
       n = if rem < chunk_sz then rem else chunk_sz end
-      if src_blk.read_at(off, buf.as_mut_ptr, n)
-        # Skip all-zero chunks to keep converted images sparse
-        non_zero = false
-        k = 0_u64
-        while k < n
-          if buf[k] != 0_u8
-            non_zero = true
-            break
-          end
-          k += 1_u64
-        end
-        if non_zero
-          _ = dst_blk.write_at!(off, buf.as_mut_ptr, n)
+      if src_blk.pread_into_ptr!(off, buf.as_mut_ptr, n)
+        # AVX2 SIMD zero-block skipping (64 bytes/iter) to keep converted images sparse
+        if !hdi.buffer_all_zero_simd?(buf.as_ptr, n)
+          _ = dst_blk.pwrite_from_ptr!(off, buf.as_ptr, n)
         end
       end
       off += n

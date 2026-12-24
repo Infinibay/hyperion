@@ -25,7 +25,8 @@ hyperion/
 │   ├── hpet.dm                   # HPET MMIO timer (0xFED0_0000)
 │   ├── acpi.dm                   # Binary ACPI 6.x (RSDP/XSDT/FADT/MADT/MCFG/HPET/TPM2/DSDT + table-loader) & SMBIOS 3.0
 │   ├── ahci.dm                   # Intel ICH9 AHCI 1.3.1 SATA disk & ATAPI CD-ROM HBA (8086:2922)
-│   ├── qcow2.dm                  # Fail-closed QCOW2 v2/v3 parser & cluster translator
+│   ├── qcow2.dm                  # Fail-closed QCOW2 v2/v3 parser & cluster translator + unified BlockImage (RAW/QCOW2/HDI)
+│   ├── hdi.dm                    # Linux-native HDI v1 disk engine (1:1 data plane, FICLONE CoW, PUNCH_HOLE TRIM, CBT, SSE4.2 CRC32C, AVX2 SIMD)
 │   ├── iso9660.dm                # Verified ISO-9660 filesystem reader for direct ISO kernel extraction
 │   ├── devices.dm                # 16550A UART, UTC CMOS RTC, PS/2 i8042, ACPI PM S5, BootInfoPort, HyperionDeviceBus
 │   ├── tpm.dm                    # TPM 2.0 CRB (0xFED4_0000) built-in command engine & swtpm SCM_RIGHTS socket bridge
@@ -142,7 +143,8 @@ dm build -O3 src/main.dm -o build/hyperion
 # Probe host KVM / Hyper-V / vhost / VFIO / OVMF + integrated Stage-1/Stage-2 subsystems
 ./build/hyperion probe
 
-# Manage disk images via native `hyperion img` CLI (real QCOW2 v3 / RAW files)
+# Manage disk images via native `hyperion img` CLI (real HDI v1 / QCOW2 v3 / RAW files)
+./build/hyperion img create /tmp/vm.hdi hdi 64M
 ./build/hyperion img create /tmp/vm.qcow2 qcow2 16M
 ./build/hyperion img info /tmp/vm.qcow2
 ./build/hyperion img check /tmp/vm.qcow2

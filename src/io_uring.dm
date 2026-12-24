@@ -18,6 +18,9 @@ import kvm_abi
 
 pub const SYS_IO_URING_SETUP: Int64 = 425
 pub const SYS_IO_URING_ENTER: Int64 = 426
+pub const SYS_IO_URING_REGISTER: Int64 = 427
+pub const IORING_REGISTER_FILES: UInt32 = 2_u32
+pub const IORING_UNREGISTER_FILES: UInt32 = 3_u32
 pub const IORING_OFF_SQ_RING: Int64 = 0
 pub const IORING_OFF_CQ_RING: Int64 = 0x0800_0000
 pub const IORING_OFF_SQES: Int64 = 0x1000_0000
@@ -26,6 +29,7 @@ pub const IORING_ENTER_GETEVENTS: UInt32 = 1_u32
 extern_spec("uring_libc")
   def c_syscall_setup(nr: Int64, entries: UInt32, params: RawPtr) -> Int64 as "syscall"
   def c_syscall_enter(nr: Int64, fd: UInt32, to_submit: UInt32, min_complete: UInt32, flags: UInt32, sig: RawPtr, sz: Size) -> Int64 as "syscall"
+  def c_syscall_register(nr: Int64, fd: UInt32, opcode: UInt32, arg: RawPtr, nr_args: UInt32) -> Int64 as "syscall"
   def c_mmap(addr: RawPtr, len: Size, prot: Int32, flags: Int32, fd: Int32, off: Int64) -> RawPtr as "mmap"
   def c_munmap(addr: RawPtr, len: Size) -> Int32 as "munmap"
   def c_open(path: CStr, flags: Int32, mode: UInt32) -> Int32 as "open"
@@ -48,6 +52,7 @@ pub const IORING_SETUP_SQ_AFF: UInt32 = 4_u32
 pub const IORING_SETUP_CQSIZE: UInt32 = 8_u32
 pub const IORING_SETUP_COOP_TASKRUN: UInt32 = 256_u32
 pub const IORING_SETUP_SINGLE_ISSUER: UInt32 = 4096_u32
+pub const IORING_SETUP_DEFER_TASKRUN: UInt32 = 8192_u32
 
 # SQE opcodes
 pub const IORING_OP_NOP: UInt8 = 0_u8
@@ -871,6 +876,11 @@ pub def live_unlink_file(file_path: StrView)
   end
 end
 
+#[repr(C)]
+struct UringFdSlot
+  fd: Int32
+end
+
 pub struct LiveIoUring
   ring_fd: Int32
   sq_entries: UInt32
@@ -899,12 +909,29 @@ impl LiveIoUring
     if !uring_power_of_two?(entries)
       return Err("LiveIoUring entries must be power of 2 in 1..=32768")
     end
-    # Linux x86-64 `struct io_uring_params` is exactly 120 bytes
+    # Linux x86-64 `struct io_uring_params` is exactly 120 bytes.
+    # Try SINGLE_ISSUER | DEFER_TASKRUN (Linux 6.1+) first for deterministic low-jitter completions,
+    # falling back cleanly to default flags on older kernels.
     mut params = Array[UInt8].new
     params.resize!(120_u64)
+    fast_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN
+    params[8] = (fast_flags & 0xFF_u32).to_u8
+    params[9] = ((fast_flags >> 8_u32) & 0xFF_u32).to_u8
+    params[10] = ((fast_flags >> 16_u32) & 0xFF_u32).to_u8
+    params[11] = ((fast_flags >> 24_u32) & 0xFF_u32).to_u8
     fd_raw = -1
-    trusted(reason: "Invoke Linux SYS_io_uring_setup(425) with 120-byte zeroed io_uring_params") do
+    trusted(reason: "Invoke Linux SYS_io_uring_setup(425) with SINGLE_ISSUER|DEFER_TASKRUN") do
       fd_raw = uring_libc.c_syscall_setup(SYS_IO_URING_SETUP, entries, params.as_mut_ptr)
+    end
+    if fd_raw < 0
+      # Fallback to flags=0
+      params[8] = 0_u8
+      params[9] = 0_u8
+      params[10] = 0_u8
+      params[11] = 0_u8
+      trusted(reason: "Fallback Linux SYS_io_uring_setup(425) with default flags") do
+        fd_raw = uring_libc.c_syscall_setup(SYS_IO_URING_SETUP, entries, params.as_mut_ptr)
+      end
     end
     if fd_raw < 0
       e = sys.errno
@@ -977,29 +1004,39 @@ impl LiveIoUring
     ))
   end
 
-  # Writes a 64-byte SQE into the kernel-mapped SQE array and advances SQ tail.
+  # Register a file descriptor into the kernel fixed-file table (`IORING_REGISTER_FILES`)
+  # so SQEs with `IOSQE_FIXED_FILE` bypass atomic `fget`/`fput` on every I/O!
+  pub def register_fixed_fd!(fd: Int32) -> Result[Int32, String]
+    return Err("LiveIoUring is closed") if @closed
+    mut fd_slot = UringFdSlot.new(fd: fd)
+    rc = -1
+    trusted(reason: "Register fixed file descriptor with SYS_io_uring_register(IORING_REGISTER_FILES)") do
+      rc = uring_libc.c_syscall_register(SYS_IO_URING_REGISTER, @ring_fd.to_u32, IORING_REGISTER_FILES, Mem.addr_of(fd_slot), 1_u32)
+    end
+    if rc < 0
+      return Err("io_uring_register(FILES) failed (errno=#{sys.errno})")
+    end
+    Ok(0_i32)
+  end
+
+  # Writes a 64-byte SQE directly in unrolled straight-line stores and advances SQ tail.
   pub def queue_sqe!(opcode: UInt8, fd: Int32, offset: UInt64, buf_addr: UInt64, len: UInt32, op_flags: UInt32, user_data: UInt64, sqe_flags: UInt8 = 0_u8) -> Result[UInt32, String]
     return Err("LiveIoUring is closed") if @closed
     sq_tail = kvm_abi.mem_read_u32(@sq_ring_ptr, @sq_off_tail)
     idx = sq_tail & @sq_mask
     sqe_off = idx.to_u64 * IORING_SQE_SIZE
 
-    # Zero all 64 bytes of the SQE slot
-    i = 0_u64
-    while i < 64_u64
-      kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + i, 0_u64)
-      i += 8_u64
-    end
-
-    # Populate Linux `struct io_uring_sqe` fields at exact ABI offsets
-    kvm_abi.mem_write_u8(@sqes_ptr, sqe_off + 0_u64, opcode)
-    kvm_abi.mem_write_u8(@sqes_ptr, sqe_off + 1_u64, sqe_flags)
-    kvm_abi.mem_write_u32(@sqes_ptr, sqe_off + 4_u64, fd.to_u32)
+    # Unrolled 64-byte Linux `struct io_uring_sqe` population (zero loop overhead, zero redundant writes)
+    word0 = opcode.to_u64 | (sqe_flags.to_u64 << 8_u64) | (fd.to_u32.to_u64 << 32_u64)
+    word3 = len.to_u64 | (op_flags.to_u64 << 32_u64)
+    kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 0_u64, word0)
     kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 8_u64, offset)
     kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 16_u64, buf_addr)
-    kvm_abi.mem_write_u32(@sqes_ptr, sqe_off + 24_u64, len)
-    kvm_abi.mem_write_u32(@sqes_ptr, sqe_off + 28_u64, op_flags)
+    kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 24_u64, word3)
     kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 32_u64, user_data)
+    kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 40_u64, 0_u64)
+    kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 48_u64, 0_u64)
+    kvm_abi.mem_write_u64(@sqes_ptr, sqe_off + 56_u64, 0_u64)
 
     # Publish index in SQ array and advance SQ tail
     kvm_abi.mem_write_u32(@sq_ring_ptr, @sq_off_array + idx.to_u64 * 4_u64, idx)

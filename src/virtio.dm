@@ -1315,21 +1315,15 @@ impl VirtioBlk
                   status = VIRTIO_BLK_S_IOERR
                   break
                 end
-                if byte_len > 0_u64 && req_type == VIRTIO_BLK_T_WRITE_ZEROES
-                  # Zero virtual blocks cleanly through BlockImage (raw & qcow2 safe)
-                  zbuf = Array[UInt8].new
-                  chunk_sz = if byte_len < 65536_u64 then byte_len else 65536_u64 end
-                  zbuf.resize!(chunk_sz)
-                  rem = byte_len
-                  cur_off = seg_off
-                  while rem > 0_u64
-                    wlen = if rem < chunk_sz then rem else chunk_sz end
-                    if !@image.pwrite_from_ptr!(cur_off, zbuf.as_ptr, wlen)
-                      status = VIRTIO_BLK_S_IOERR
-                      break
-                    end
-                    cur_off += wlen
-                    rem -= wlen
+                if byte_len > 0_u64 && req_type == VIRTIO_BLK_T_DISCARD
+                  if !@image.discard!(seg_off, byte_len)
+                    status = VIRTIO_BLK_S_IOERR
+                    break
+                  end
+                elsif byte_len > 0_u64 && req_type == VIRTIO_BLK_T_WRITE_ZEROES
+                  if !@image.write_zeroes!(seg_off, byte_len)
+                    status = VIRTIO_BLK_S_IOERR
+                    break
                   end
                 end
                 s_i += 1_u64

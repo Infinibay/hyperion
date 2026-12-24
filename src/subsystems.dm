@@ -208,8 +208,10 @@ def parse_img_format(fmt_str: StrView) -> Result[ctl_v2.DiskImageFormat, String]
     Ok(ctl_v2.DiskImageFormat::ImgRaw)
   elsif fmt_str == "qcow2" || fmt_str == "QCOW2"
     Ok(ctl_v2.DiskImageFormat::ImgQcow2)
+  elsif fmt_str == "hdi" || fmt_str == "HDI"
+    Ok(ctl_v2.DiskImageFormat::ImgHdi)
   else
-    Err("unsupported image format '#{fmt_str}' (expected 'raw' or 'qcow2')")
+    Err("unsupported image format '#{fmt_str}' (expected 'raw', 'qcow2', or 'hdi')")
   end
 end
 

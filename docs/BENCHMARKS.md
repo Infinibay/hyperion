@@ -35,6 +35,21 @@ Reproducible performance measurements comparing **bare-metal Linux** against a l
 
 ---
 
+## HDI v1 (Hyperion Disk Image) — Native Linux Storage Benchmarks
+
+Head-to-head host storage benchmark on **NVMe Btrfs** (Linux `7.3.9`, `-O3, lto=full, --no-runtime-contracts`, 3-run medians via [`scripts/bench_hdi.dm`](../scripts/bench_hdi.dm)) comparing **RAW** (baseline), **QCOW2 v3**, and Hyperion's Linux-native **HDI v1** (`src/hdi.dm`: 1:1 direct data plane, hardware SSE4.2 CRC32C ping-pong A/B superblocks, AVX2 SIMD zero-block scanning, `TZCNT`/`BLSR` CBT dirty bitmaps, `FICLONE` $O(1)$ CoW snapshots, `FALLOC_FL_PUNCH_HOLE` TRIM, `F_SET_RW_HINT`, and `io_uring` `SINGLE_ISSUER | DEFER_TASKRUN` + `IORING_REGISTER_FILES`):
+
+| Workload (64 MiB on NVMe Btrfs) | RAW (Baseline) | QCOW2 v3 | **HDI v1 (Direct)** | **HDI v1 (`io_uring` ×16)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Seq Write 64 MiB (64K, fresh alloc)** | `3,915 MiB/s` | `2,129 MiB/s` *(54%)* | **`4,472 MiB/s`** *(114% RAW / **2.1× QCOW2**)* | `3,626 MiB/s` |
+| **Seq Read 64 MiB (64K)** | `11,477 MiB/s` | `11,569 MiB/s` | **`12,307 MiB/s`** *(107% RAW)* | `10,281 MiB/s` |
+| **Rand 4K Write (4,096 ops)** | `159,210 IOPS` | `131,810 IOPS` *(83%)* | **`170,858 IOPS`** *(107% RAW / **+30% QCOW2**)* | `134,914 IOPS` *(pico `150,053`)* |
+| **Rand 4K Read (4,096 ops)** | `1,245,363 IOPS` | `1,183,815 IOPS` | **`1,177,688–1,262,638 IOPS`** | `955,669–1,021,701 IOPS` |
+| **O(1) `FICLONE` Snapshot (64 MiB disk)** | — | — | **`13.5 ms`** *(incl. `fdatasync` + A/B commit)* | — |
+| **Real TRIM (`FALLOC_FL_PUNCH_HOLE`, 32 MiB)** | — | — | **`2.10 ms`** *(`64 MiB → 32 MiB`, `32 MiB` reclaimed)* | — |
+
+---
+
 ## Honest Methodology & Known Caveats
 
 1. **CPU small-block OpenSSL differences:** On 16–64 byte SHA-256 blocks, the Arch Linux host OpenSSL (`-O3 -march=x86-64-v3`) outpaces Ubuntu's distro OpenSSL (`-O2 -fzero-call-used-regs=used-gpr -fno-omit-frame-pointer`) regardless of virtualization; 16 KiB blocks isolate raw hardware SHA-NI/AVX execution (`98.1%` 1T / `97.8%` 8T).
@@ -51,4 +66,8 @@ Reproducible performance measurements comparing **bare-metal Linux** against a l
 
 # Run the exact same CPU/RAM/Disk workload inside a Linux guest VM
 ./scripts/bench.sh --guest
+
+# Run the native HDI v1 vs QCOW2 v3 vs RAW storage benchmark (-O3)
+dm build -O3 --no-runtime-contracts scripts/bench_hdi.dm -o build/bench_hdi
+./build/bench_hdi
 ```

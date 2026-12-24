@@ -15,6 +15,7 @@
 module HyperionQcow2
 
 import kvm_abi
+import hdi
 import std.io.compress
 import std.io.path
 
@@ -730,6 +731,8 @@ pub struct BlockImage
   path_str: String
   virtual_size: UInt64
   qcow2_mode: Bool
+  hdi_mode: Bool
+  hdi_img: hdi.HdiImage
 end
 
 impl Drop for BlockImage
@@ -745,12 +748,29 @@ impl BlockImage
       read_only: true,
       path_str: "".to_string,
       virtual_size: 0_u64,
-      qcow2_mode: false
+      qcow2_mode: false,
+      hdi_mode: false,
+      hdi_img: hdi.HdiImage.empty
     )
   end
 
   pub def open(img_path: StrView, read_only: Bool = false) -> Result[BlockImage, String]
     return Err("block image path is empty") if img_path.empty?
+
+    # Fast magic detection for Linux-native HDI v1 images (`HDI1`)
+    if hdi.HdiImage.is_hdi_file?(img_path)
+      img = try hdi.HdiImage.open(img_path, read_only)
+      vsize = img.virtual_size
+      return Ok(BlockImage.new(
+        layers: Array[ImageLayer].new,
+        read_only: read_only,
+        path_str: img_path.to_string,
+        virtual_size: vsize,
+        qcow2_mode: false,
+        hdi_mode: true,
+        hdi_img: take img
+      ))
+    end
 
     layers = Array[ImageLayer].new
     top = try ImageLayer.open_single(img_path, read_only)
@@ -791,16 +811,26 @@ impl BlockImage
       read_only: read_only,
       path_str: img_path.to_string,
       virtual_size: vsize,
-      qcow2_mode: is_q
+      qcow2_mode: is_q,
+      hdi_mode: false,
+      hdi_img: hdi.HdiImage.empty
     ))
   end
 
   pub def open? -> Bool
-    @layers.size > 0_u64 && @layers[0].fd >= 0_i32
+    if @hdi_mode
+      @hdi_img.open?
+    else
+      @layers.size > 0_u64 && @layers[0].fd >= 0_i32
+    end
   end
 
   pub def is_qcow2? -> Bool
     @qcow2_mode
+  end
+
+  pub def is_hdi? -> Bool
+    @hdi_mode
   end
 
   pub def read_only? -> Bool
@@ -812,7 +842,13 @@ impl BlockImage
   end
 
   pub def format_name -> StrView
-    if @qcow2_mode then "qcow2" else "raw" end
+    if @hdi_mode
+      "hdi"
+    elsif @qcow2_mode
+      "qcow2"
+    else
+      "raw"
+    end
   end
 
   pub def path -> StrView
@@ -820,10 +856,13 @@ impl BlockImage
   end
 
   pub def backing_chain_len -> UInt64
-    @layers.size
+    if @hdi_mode then 1_u64 else @layers.size end
   end
 
   pub def close!
+    if @hdi_mode
+      @hdi_img.close!
+    end
     i = 0_u64
     while i < @layers.size
       @layers[i].close_fd!
@@ -836,7 +875,53 @@ impl BlockImage
   pub def flush! -> Bool
     return false unless open?
     return true if @read_only
+    if @hdi_mode
+      return @hdi_img.flush!
+    end
     kvm_abi.fsync_fd(@layers[0].fd) >= 0_i32
+  end
+
+  # Real TRIM / UNMAP discard support (HDI & RAW use Linux `FALLOC_FL_PUNCH_HOLE`)
+  pub def discard!(offset: UInt64, len: UInt64) -> Bool
+    return false unless open?
+    return false if @read_only
+    return true if len == 0_u64
+    return false unless qcow2_io_in_bounds?(offset, len, @virtual_size)
+    if @hdi_mode
+      return @hdi_img.discard!(offset, len)
+    end
+    if !@layers[0].is_qcow2
+      rc = hdi.linux_fallocate(@layers[0].fd, hdi.FALLOC_FL_PUNCH_HOLE | hdi.FALLOC_FL_KEEP_SIZE, offset, len)
+      return rc == 0_i32
+    end
+    true
+  end
+
+  # Real hardware-accelerated WRITE_ZEROES support (HDI & RAW use `FALLOC_FL_ZERO_RANGE`)
+  pub def write_zeroes!(offset: UInt64, len: UInt64) -> Bool
+    return false unless open?
+    return false if @read_only
+    return true if len == 0_u64
+    return false unless qcow2_io_in_bounds?(offset, len, @virtual_size)
+    if @hdi_mode
+      return @hdi_img.write_zeroes!(offset, len)
+    end
+    if !@layers[0].is_qcow2
+      rc = hdi.linux_fallocate(@layers[0].fd, hdi.FALLOC_FL_ZERO_RANGE | hdi.FALLOC_FL_KEEP_SIZE, offset, len)
+      return true if rc == 0_i32
+    end
+    mut zbuf = Array[UInt8].new
+    chunk_sz = if len < 65536_u64 then len else 65536_u64 end
+    zbuf.resize!(chunk_sz)
+    rem = len
+    cur_off = offset
+    while rem > 0_u64
+      wlen = if rem < chunk_sz then rem else chunk_sz end
+      return false unless pwrite_from_ptr!(cur_off, zbuf.as_ptr, wlen)
+      cur_off += wlen
+      rem -= wlen
+    end
+    true
   end
 
   # Read `len` bytes starting at `offset` from layer `start_depth` (falling through backing chain)
@@ -973,6 +1058,9 @@ impl BlockImage
   pub def pread_into_ptr!(offset: UInt64, dst_ptr: RawPtr, len: UInt64) -> Bool
     return false unless open?
     return true if len == 0_u64
+    if @hdi_mode
+      return @hdi_img.pread_into_ptr!(offset, dst_ptr, len)
+    end
     read_from_layer_into_ptr!(0_u64, offset, dst_ptr, len)
   end
 
@@ -997,6 +1085,11 @@ impl BlockImage
     return false if @read_only
     return true if len == 0_u64
     return false unless qcow2_io_in_bounds?(offset, len, @virtual_size)
+
+    # Linux-native HDI 1:1 direct data plane fast path
+    if @hdi_mode
+      return @hdi_img.pwrite_from_ptr!(offset, src_ptr, len)
+    end
 
     # Raw image fast path
     if !@layers[0].is_qcow2
