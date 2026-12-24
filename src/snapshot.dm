@@ -15,6 +15,7 @@ module HyperionSnapshot
 import std.io.fs as fs
 import std.os.sys as sys
 import kvm_abi
+import memory
 
 extern_spec("libc")
   def c_syscall_uffd(nr: Int64, flags: Int64) -> Int64 as "syscall"
@@ -279,6 +280,64 @@ def read_u64_le(buf: Array[UInt8], off: UInt64) -> Result[UInt64, String]
   Ok(lo.to_u64 | (hi.to_u64 << 32_u64))
 end
 
+def append_bytes_fast!(mut dst: Array[UInt8], src: Array[UInt8])
+  n = src.size
+  return if n == 0_u64
+  old_len = dst.size
+  dst.resize!(old_len + n)
+  kvm_abi.mem_copy(kvm_abi.ptr_offset(dst.as_mut_ptr, old_len), 0_u64, src.as_ptr, 0_u64, n)
+end
+
+def push_kvm_seg_le!(mut buf: Array[UInt8], seg: kvm_abi.KvmSegment)
+  push_u64_le!(mut buf, seg.base)
+  push_u32_le!(mut buf, seg.limit)
+  push_u16_le!(mut buf, seg.selector)
+  buf.push!(seg.seg_type)
+  buf.push!(seg.present)
+  buf.push!(seg.dpl)
+  buf.push!(seg.db)
+  buf.push!(seg.s)
+  buf.push!(seg.l)
+  buf.push!(seg.g)
+  buf.push!(seg.avl)
+  buf.push!(seg.unusable)
+  buf.push!(seg.padding)
+end
+
+def read_kvm_seg_le(buf: Array[UInt8], mut off: UInt64) -> Result[kvm_abi.KvmSegment, String]
+  return Err("Truncated KvmSegment at offset #{off}") if off + 24_u64 > buf.size
+  base = try read_u64_le(buf, off); off += 8_u64
+  limit = try read_u32_le(buf, off); off += 4_u64
+  selector = try read_u16_le(buf, off); off += 2_u64
+  seg_type = buf[off]; off += 1_u64
+  present = buf[off]; off += 1_u64
+  dpl = buf[off]; off += 1_u64
+  db = buf[off]; off += 1_u64
+  s = buf[off]; off += 1_u64
+  l = buf[off]; off += 1_u64
+  g = buf[off]; off += 1_u64
+  avl = buf[off]; off += 1_u64
+  unusable = buf[off]; off += 1_u64
+  padding = buf[off]; off += 1_u64
+  Ok(kvm_abi.KvmSegment.new(
+    base: base, limit: limit, selector: selector,
+    seg_type: seg_type, present: present, dpl: dpl, db: db,
+    s: s, l: l, g: g, avl: avl, unusable: unusable, padding: padding
+  ))
+end
+
+def push_kvm_dtable_le!(mut buf: Array[UInt8], dt: kvm_abi.KvmDtable)
+  push_u64_le!(mut buf, dt.base)
+  push_u16_le!(mut buf, dt.limit)
+end
+
+def read_kvm_dtable_le(buf: Array[UInt8], mut off: UInt64) -> Result[kvm_abi.KvmDtable, String]
+  return Err("Truncated KvmDtable at offset #{off}") if off + 10_u64 > buf.size
+  base = try read_u64_le(buf, off); off += 8_u64
+  limit = try read_u16_le(buf, off); off += 2_u64
+  Ok(kvm_abi.KvmDtable.new(base: base, limit: limit, pad0: 0_u16, pad1: 0_u16, pad2: 0_u16))
+end
+
 pub def fnv1a_64(data: Array[UInt8], start_off: UInt64 = 0_u64) -> UInt64
   h = 0xCBF2_9CE4_8422_2325_u64
   i = start_off
@@ -327,13 +386,39 @@ pub struct VcpuSnapshotState
   rbx: UInt64
   rcx: UInt64
   rdx: UInt64
+  rsi: UInt64
+  rdi: UInt64
+  r8: UInt64
+  r9: UInt64
+  r10: UInt64
+  r11: UInt64
+  r12: UInt64
+  r13: UInt64
+  r14: UInt64
+  r15: UInt64
   rflags: UInt64
   cr0: UInt64
+  cr2: UInt64
   cr3: UInt64
   cr4: UInt64
+  cr8: UInt64
   efer: UInt64
   cs_base: UInt64
   cs_selector: UInt16
+  cs: kvm_abi.KvmSegment
+  ds: kvm_abi.KvmSegment
+  es: kvm_abi.KvmSegment
+  fs: kvm_abi.KvmSegment
+  gs: kvm_abi.KvmSegment
+  ss: kvm_abi.KvmSegment
+  tr: kvm_abi.KvmSegment
+  ldt: kvm_abi.KvmSegment
+  gdt: kvm_abi.KvmDtable
+  idt: kvm_abi.KvmDtable
+  int_bm0: UInt64
+  int_bm1: UInt64
+  int_bm2: UInt64
+  int_bm3: UInt64
   apic_base: UInt64
   lapic_tpr: UInt32
   lapic_svr: UInt32
@@ -347,6 +432,10 @@ end
 
 impl VcpuSnapshotState
   pub def new_default(vcpu_id: UInt32) -> VcpuSnapshotState
+    zs = kvm_abi.zero_sregs
+    mut cs_seg = zs.cs
+    cs_seg.base = 0xFFFF_0000_u64
+    cs_seg.selector = 0xF000_u16
     VcpuSnapshotState.new(
       vcpu_id: vcpu_id,
       rip: 0xFFF0_u64,
@@ -356,13 +445,39 @@ impl VcpuSnapshotState
       rbx: 0_u64,
       rcx: 0_u64,
       rdx: 0_u64,
+      rsi: 0_u64,
+      rdi: 0_u64,
+      r8: 0_u64,
+      r9: 0_u64,
+      r10: 0_u64,
+      r11: 0_u64,
+      r12: 0_u64,
+      r13: 0_u64,
+      r14: 0_u64,
+      r15: 0_u64,
       rflags: 0x2_u64,
       cr0: 0x6000_0010_u64,
+      cr2: 0_u64,
       cr3: 0_u64,
       cr4: 0_u64,
+      cr8: 0_u64,
       efer: 0_u64,
       cs_base: 0xFFFF_0000_u64,
       cs_selector: 0xF000_u16,
+      cs: cs_seg,
+      ds: zs.ds,
+      es: zs.es,
+      fs: zs.fs,
+      gs: zs.gs,
+      ss: zs.ss,
+      tr: zs.tr,
+      ldt: zs.ldt,
+      gdt: zs.gdt,
+      idt: zs.idt,
+      int_bm0: 0_u64,
+      int_bm1: 0_u64,
+      int_bm2: 0_u64,
+      int_bm3: 0_u64,
       apic_base: 0xFEE0_0900_u64,
       lapic_tpr: 0_u32,
       lapic_svr: 0x1FF_u32,
@@ -372,6 +487,86 @@ impl VcpuSnapshotState
       xsave_digest: 0_u64,
       mp_state: 0_u32,
       msrs: Array[MsrEntry].new
+    )
+  end
+
+  pub def from_kvm(
+    vcpu_id: UInt32,
+    regs: kvm_abi.KvmRegs,
+    sregs: kvm_abi.KvmSregs,
+    mp_state: UInt32 = 0_u32
+  ) -> VcpuSnapshotState
+    VcpuSnapshotState.new(
+      vcpu_id: vcpu_id,
+      rip: regs.rip,
+      rsp: regs.rsp,
+      rbp: regs.rbp,
+      rax: regs.rax,
+      rbx: regs.rbx,
+      rcx: regs.rcx,
+      rdx: regs.rdx,
+      rsi: regs.rsi,
+      rdi: regs.rdi,
+      r8: regs.r8,
+      r9: regs.r9,
+      r10: regs.r10,
+      r11: regs.r11,
+      r12: regs.r12,
+      r13: regs.r13,
+      r14: regs.r14,
+      r15: regs.r15,
+      rflags: regs.rflags,
+      cr0: sregs.cr0,
+      cr2: sregs.cr2,
+      cr3: sregs.cr3,
+      cr4: sregs.cr4,
+      cr8: sregs.cr8,
+      efer: sregs.efer,
+      cs_base: sregs.cs.base,
+      cs_selector: sregs.cs.selector,
+      cs: sregs.cs,
+      ds: sregs.ds,
+      es: sregs.es,
+      fs: sregs.fs,
+      gs: sregs.gs,
+      ss: sregs.ss,
+      tr: sregs.tr,
+      ldt: sregs.ldt,
+      gdt: sregs.gdt,
+      idt: sregs.idt,
+      int_bm0: sregs.int_bm0,
+      int_bm1: sregs.int_bm1,
+      int_bm2: sregs.int_bm2,
+      int_bm3: sregs.int_bm3,
+      apic_base: sregs.apic_base,
+      lapic_tpr: 0_u32,
+      lapic_svr: 0x1FF_u32,
+      lapic_lvt_timer: 0x1_0000_u32,
+      xcr0: 0x7_u64,
+      xsave_size: 832_u32,
+      xsave_digest: 0_u64,
+      mp_state: mp_state,
+      msrs: Array[MsrEntry].new
+    )
+  end
+
+  pub def to_kvm_regs -> kvm_abi.KvmRegs
+    kvm_abi.KvmRegs.new(
+      rax: @rax, rbx: @rbx, rcx: @rcx, rdx: @rdx,
+      rsi: @rsi, rdi: @rdi, rsp: @rsp, rbp: @rbp,
+      r8: @r8, r9: @r9, r10: @r10, r11: @r11,
+      r12: @r12, r13: @r13, r14: @r14, r15: @r15,
+      rip: @rip, rflags: @rflags
+    )
+  end
+
+  pub def to_kvm_sregs -> kvm_abi.KvmSregs
+    kvm_abi.KvmSregs.new(
+      cs: @cs, ds: @ds, es: @es, fs: @fs, gs: @gs, ss: @ss,
+      tr: @tr, ldt: @ldt, gdt: @gdt, idt: @idt,
+      cr0: @cr0, cr2: @cr2, cr3: @cr3, cr4: @cr4, cr8: @cr8,
+      efer: @efer, apic_base: @apic_base,
+      int_bm0: @int_bm0, int_bm1: @int_bm1, int_bm2: @int_bm2, int_bm3: @int_bm3
     )
   end
 
@@ -535,6 +730,33 @@ impl VmSnapshot
     Ok(csum)
   end
 
+  # Captures all non-zero RAM pages from a live GuestMemory into compact sparse RAM chunks.
+  pub def capture_sparse_ram!(mem: memory.GuestMemory, max_scan_bytes: UInt64 = 0_u64) -> Result[UInt64, String]
+    chunks = try mem.collect_nonzero_ram_chunks(max_scan_bytes)
+    mut total_bytes = 0_u64
+    i = 0_u64
+    while i < chunks.size
+      ch = chunks[i]
+      total_bytes += ch.data.size
+      _ = try add_ram_region!(ch.slot_id, ch.gpa, ch.data, zero_pages_elided: 0_u64)
+      i += 1_u64
+    end
+    Ok(total_bytes)
+  end
+
+  # Restores all captured RAM chunks directly back into a live GuestMemory via bulk mem_copy.
+  pub def restore_ram_into!(mut mem: memory.GuestMemory) -> Result[UInt64, String]
+    mut restored_bytes = 0_u64
+    i = 0_u64
+    while i < @ram_regions.size
+      r = @ram_regions[i]
+      _ = try mem.write_bytes!(r.gpa, r.data)
+      restored_bytes += r.data.size
+      i += 1_u64
+    end
+    Ok(restored_bytes)
+  end
+
   pub def all_disks_quiesced? -> Bool
     i = 0_u64
     while i < @disks.size
@@ -572,13 +794,39 @@ impl VmSnapshot
       push_u64_le!(mut vcpu_sec, v.rbx)
       push_u64_le!(mut vcpu_sec, v.rcx)
       push_u64_le!(mut vcpu_sec, v.rdx)
+      push_u64_le!(mut vcpu_sec, v.rsi)
+      push_u64_le!(mut vcpu_sec, v.rdi)
+      push_u64_le!(mut vcpu_sec, v.r8)
+      push_u64_le!(mut vcpu_sec, v.r9)
+      push_u64_le!(mut vcpu_sec, v.r10)
+      push_u64_le!(mut vcpu_sec, v.r11)
+      push_u64_le!(mut vcpu_sec, v.r12)
+      push_u64_le!(mut vcpu_sec, v.r13)
+      push_u64_le!(mut vcpu_sec, v.r14)
+      push_u64_le!(mut vcpu_sec, v.r15)
       push_u64_le!(mut vcpu_sec, v.rflags)
       push_u64_le!(mut vcpu_sec, v.cr0)
+      push_u64_le!(mut vcpu_sec, v.cr2)
       push_u64_le!(mut vcpu_sec, v.cr3)
       push_u64_le!(mut vcpu_sec, v.cr4)
+      push_u64_le!(mut vcpu_sec, v.cr8)
       push_u64_le!(mut vcpu_sec, v.efer)
       push_u64_le!(mut vcpu_sec, v.cs_base)
       push_u16_le!(mut vcpu_sec, v.cs_selector)
+      push_kvm_seg_le!(mut vcpu_sec, v.cs)
+      push_kvm_seg_le!(mut vcpu_sec, v.ds)
+      push_kvm_seg_le!(mut vcpu_sec, v.es)
+      push_kvm_seg_le!(mut vcpu_sec, v.fs)
+      push_kvm_seg_le!(mut vcpu_sec, v.gs)
+      push_kvm_seg_le!(mut vcpu_sec, v.ss)
+      push_kvm_seg_le!(mut vcpu_sec, v.tr)
+      push_kvm_seg_le!(mut vcpu_sec, v.ldt)
+      push_kvm_dtable_le!(mut vcpu_sec, v.gdt)
+      push_kvm_dtable_le!(mut vcpu_sec, v.idt)
+      push_u64_le!(mut vcpu_sec, v.int_bm0)
+      push_u64_le!(mut vcpu_sec, v.int_bm1)
+      push_u64_le!(mut vcpu_sec, v.int_bm2)
+      push_u64_le!(mut vcpu_sec, v.int_bm3)
       push_u64_le!(mut vcpu_sec, v.apic_base)
       push_u32_le!(mut vcpu_sec, v.lapic_tpr)
       push_u32_le!(mut vcpu_sec, v.lapic_svr)
@@ -643,11 +891,7 @@ impl VmSnapshot
       push_u64_le!(mut ram_sec, r.zero_pages_elided)
       push_u64_le!(mut ram_sec, r.checksum)
       push_u32_le!(mut ram_sec, r.data.size.to_u32)
-      bi = 0_u64
-      while bi < r.data.size
-        ram_sec.push!(r.data[bi])
-        bi += 1_u64
-      end
+      append_bytes_fast!(mut ram_sec, r.data)
       ri += 1_u64
     end
 
@@ -680,30 +924,14 @@ impl VmSnapshot
     push_u64_le!(mut body, off_ram)
     push_u64_le!(mut body, ram_sec.size)
 
-    i = 0_u64
-    while i < vcpu_sec.size
-      body.push!(vcpu_sec[i])
-      i += 1_u64
-    end
-    i = 0_u64
-    while i < dev_sec.size
-      body.push!(dev_sec[i])
-      i += 1_u64
-    end
-    i = 0_u64
-    while i < disk_sec.size
-      body.push!(disk_sec[i])
-      i += 1_u64
-    end
-    i = 0_u64
-    while i < ram_sec.size
-      body.push!(ram_sec[i])
-      i += 1_u64
-    end
+    append_bytes_fast!(mut body, vcpu_sec)
+    append_bytes_fast!(mut body, dev_sec)
+    append_bytes_fast!(mut body, disk_sec)
+    append_bytes_fast!(mut body, ram_sec)
 
     payload_csum = fnv1a_64(body, 0_u64)
 
-    mut out = Array[UInt8].new
+    mut out = Array[UInt8].with_capacity(total_size)
     push_u32_le!(mut out, SNAPSHOT_MAGIC)
     push_u32_le!(mut out, SNAPSHOT_SCHEMA_V1)
     push_u32_le!(mut out, if @crash_consistent_ok then 1_u32 else 0_u32 end)
@@ -715,11 +943,7 @@ impl VmSnapshot
     push_u64_le!(mut out, payload_csum)
     push_u64_le!(mut out, 0_u64)
 
-    i = 0_u64
-    while i < body.size
-      out.push!(body[i])
-      i += 1_u64
-    end
+    append_bytes_fast!(mut out, body)
     Ok(out)
   end
 
@@ -793,13 +1017,39 @@ pub def decode_snapshot_binary(raw: Array[UInt8]) -> Result[VmSnapshot, String]
         rbx = try read_u64_le(raw, pos); pos += 8_u64
         rcx = try read_u64_le(raw, pos); pos += 8_u64
         rdx = try read_u64_le(raw, pos); pos += 8_u64
+        rsi = try read_u64_le(raw, pos); pos += 8_u64
+        rdi = try read_u64_le(raw, pos); pos += 8_u64
+        r8 = try read_u64_le(raw, pos); pos += 8_u64
+        r9 = try read_u64_le(raw, pos); pos += 8_u64
+        r10 = try read_u64_le(raw, pos); pos += 8_u64
+        r11 = try read_u64_le(raw, pos); pos += 8_u64
+        r12 = try read_u64_le(raw, pos); pos += 8_u64
+        r13 = try read_u64_le(raw, pos); pos += 8_u64
+        r14 = try read_u64_le(raw, pos); pos += 8_u64
+        r15 = try read_u64_le(raw, pos); pos += 8_u64
         rflags = try read_u64_le(raw, pos); pos += 8_u64
         cr0 = try read_u64_le(raw, pos); pos += 8_u64
+        cr2 = try read_u64_le(raw, pos); pos += 8_u64
         cr3 = try read_u64_le(raw, pos); pos += 8_u64
         cr4 = try read_u64_le(raw, pos); pos += 8_u64
+        cr8 = try read_u64_le(raw, pos); pos += 8_u64
         efer = try read_u64_le(raw, pos); pos += 8_u64
         cs_base = try read_u64_le(raw, pos); pos += 8_u64
         cs_selector = try read_u16_le(raw, pos); pos += 2_u64
+        cs_seg = try read_kvm_seg_le(raw, mut pos)
+        ds_seg = try read_kvm_seg_le(raw, mut pos)
+        es_seg = try read_kvm_seg_le(raw, mut pos)
+        fs_seg = try read_kvm_seg_le(raw, mut pos)
+        gs_seg = try read_kvm_seg_le(raw, mut pos)
+        ss_seg = try read_kvm_seg_le(raw, mut pos)
+        tr_seg = try read_kvm_seg_le(raw, mut pos)
+        ldt_seg = try read_kvm_seg_le(raw, mut pos)
+        gdt_dt = try read_kvm_dtable_le(raw, mut pos)
+        idt_dt = try read_kvm_dtable_le(raw, mut pos)
+        int_bm0 = try read_u64_le(raw, pos); pos += 8_u64
+        int_bm1 = try read_u64_le(raw, pos); pos += 8_u64
+        int_bm2 = try read_u64_le(raw, pos); pos += 8_u64
+        int_bm3 = try read_u64_le(raw, pos); pos += 8_u64
         apic_base = try read_u64_le(raw, pos); pos += 8_u64
         lapic_tpr = try read_u32_le(raw, pos); pos += 4_u64
         lapic_svr = try read_u32_le(raw, pos); pos += 4_u64
@@ -820,8 +1070,12 @@ pub def decode_snapshot_binary(raw: Array[UInt8]) -> Result[VmSnapshot, String]
           vcpu_id: vcpu_id,
           rip: rip, rsp: rsp, rbp: rbp,
           rax: rax, rbx: rbx, rcx: rcx, rdx: rdx,
-          rflags: rflags, cr0: cr0, cr3: cr3, cr4: cr4, efer: efer,
+          rsi: rsi, rdi: rdi, r8: r8, r9: r9, r10: r10, r11: r11, r12: r12, r13: r13, r14: r14, r15: r15,
+          rflags: rflags, cr0: cr0, cr2: cr2, cr3: cr3, cr4: cr4, cr8: cr8, efer: efer,
           cs_base: cs_base, cs_selector: cs_selector,
+          cs: cs_seg, ds: ds_seg, es: es_seg, fs: fs_seg, gs: gs_seg, ss: ss_seg,
+          tr: tr_seg, ldt: ldt_seg, gdt: gdt_dt, idt: idt_dt,
+          int_bm0: int_bm0, int_bm1: int_bm1, int_bm2: int_bm2, int_bm3: int_bm3,
           apic_base: apic_base, lapic_tpr: lapic_tpr, lapic_svr: lapic_svr, lapic_lvt_timer: lapic_lvt_timer,
           xcr0: xcr0, xsave_size: xsave_size, xsave_digest: xsave_digest,
           mp_state: mp_state, msrs: msrs
@@ -887,10 +1141,9 @@ pub def decode_snapshot_binary(raw: Array[UInt8]) -> Result[VmSnapshot, String]
         dlen = try read_u32_le(raw, pos); pos += 4_u64
         return Err("RAM region data truncated") if pos + dlen.to_u64 > sec_end
         mut data = Array[UInt8].new
-        bi = 0_u64
-        while bi < dlen.to_u64
-          data.push!(raw[pos + bi])
-          bi += 1_u64
+        if dlen > 0_u32
+          data.resize!(dlen.to_u64)
+          kvm_abi.mem_copy(data.as_mut_ptr, 0_u64, kvm_abi.ptr_offset(raw.as_ptr, pos), 0_u64, dlen.to_u64)
         end
         pos += dlen.to_u64
         actual_rcsum = fnv1a_64(data, 0_u64)

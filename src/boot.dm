@@ -243,7 +243,7 @@ def read_le64(buf: Array[UInt8], off: UInt64) -> UInt64
   lo | (hi << 32_u64)
 end
 
-pub def parse_bzimage_header(data: Array[UInt8]) -> Result[BzImageInfo, String]
+pub def parse_bzimage_header_with_size(data: Array[UInt8], total_file_size: UInt64) -> Result[BzImageInfo, String]
   if data.size < 0x268_u64
     return Err("bzImage too small (< 0x268 bytes)")
   end
@@ -257,7 +257,7 @@ pub def parse_bzimage_header(data: Array[UInt8]) -> Result[BzImageInfo, String]
   end
   setup_sects = data[BP_OFF_SETUP_HDR]
   setup_bytes = bzimage_setup_bytes(setup_sects.to_u64)
-  if setup_bytes >= data.size
+  if setup_bytes >= total_file_size
     return Err("bzImage setup_bytes exceeds image size")
   end
   proto_ver = read_le16(data, BP_OFF_VERSION)
@@ -271,13 +271,50 @@ pub def parse_bzimage_header(data: Array[UInt8]) -> Result[BzImageInfo, String]
     setup_sects: setup_sects,
     protocol_version: proto_ver,
     setup_bytes: setup_bytes,
-    payload_size: data.size - setup_bytes,
+    payload_size: total_file_size - setup_bytes,
     kernel_alignment: kalign,
     relocatable: reloc,
     initrd_addr_max: initrd_max,
     pref_address: pref_addr,
     init_size: init_sz
   ))
+end
+
+pub def parse_bzimage_header(data: Array[UInt8]) -> Result[BzImageInfo, String]
+  parse_bzimage_header_with_size(data, data.size)
+end
+
+def query_file_size(path: StrView) -> Result[UInt64, String]
+  fd = kvm_abi.open_ro(path)
+  return Err("failed to open #{path} (rc=#{fd})") if fd < 0_i32
+  sz = kvm_abi.file_size(fd)
+  _ = kvm_abi.close_fd(fd)
+  return Err("failed to query size of #{path} (rc=#{sz})") if sz < 0
+  Ok(sz.to_u64)
+end
+
+def read_file_prefix(path: StrView, max_bytes: UInt64) -> Result[Array[UInt8], String]
+  fd = kvm_abi.open_ro(path)
+  return Err("failed to open #{path} (rc=#{fd})") if fd < 0_i32
+  sz = kvm_abi.file_size(fd)
+  if sz < 0
+    _ = kvm_abi.close_fd(fd)
+    return Err("failed to query size of #{path} (rc=#{sz})")
+  end
+  to_read = if sz.to_u64 < max_bytes then sz.to_u64 else max_bytes end
+  mut out = Array[UInt8].new
+  out.resize!(to_read)
+  loaded = 0_u64
+  while loaded < to_read
+    n = kvm_abi.pread_fd(fd, kvm_abi.ptr_offset(out.as_mut_ptr, loaded), to_read - loaded, loaded)
+    if n <= 0
+      _ = kvm_abi.close_fd(fd)
+      return Err("pread failed on #{path} at offset #{loaded} (rc=#{n})")
+    end
+    loaded += n.to_u64
+  end
+  _ = kvm_abi.close_fd(fd)
+  Ok(out)
 end
 
 pub def build_e820_map(low_ram: UInt64, high_ram: UInt64, has_tpm: Bool = true) -> Array[E820Entry]
@@ -344,12 +381,10 @@ def compute_initrd_ceiling(info: BzImageInfo, low_ram: UInt64) -> UInt64
   if low_ram < ceil then low_ram else ceil end
 end
 
-def populate_boot_params_common!(
+def populate_boot_params_header_and_e820!(
   mut mem: memory.GuestMemory,
-  kbytes: Array[UInt8],
-  info: BzImageInfo,
+  hdr_bytes: Array[UInt8],
   cmdline: StrView,
-  kernel_gpa: UInt64,
   initrd_gpa: UInt64,
   initrd_size: UInt64,
   acpi_rsdp_gpa: UInt64
@@ -357,11 +392,11 @@ def populate_boot_params_common!(
   # 1. Zero out 4 KiB boot_params zero-page at 0x7000
   _ = try mem.zero_range!(BOOT_PARAMS_GPA, 4096_u64)
 
-  # 2. Copy setup_header (0x1F1..0x290) from bzImage into boot_params
-  hdr_end = if kbytes.size < 0x290_u64 then kbytes.size else 0x290_u64 end
+  # 2. Copy setup_header (0x1F1..0x290) from bzImage header into boot_params
+  hdr_end = if hdr_bytes.size < 0x290_u64 then hdr_bytes.size else 0x290_u64 end
   off = BP_OFF_SETUP_HDR
   while off < hdr_end
-    _ = try mem.write_u8!(BOOT_PARAMS_GPA + off, kbytes[off])
+    _ = try mem.write_u8!(BOOT_PARAMS_GPA + off, hdr_bytes[off])
     off += 1_u64
   end
 
@@ -392,16 +427,7 @@ def populate_boot_params_common!(
   end
   _ = try mem.write_u8!(CMDLINE_GPA + cmd_len, 0_u8)
 
-  # 5. Copy protected-mode / 64-bit kernel payload to kernel_gpa
-  payload = Array[UInt8].with_capacity(info.payload_size)
-  pi = info.setup_bytes
-  while pi < kbytes.size
-    payload.push!(kbytes[pi])
-    pi += 1_u64
-  end
-  _ = try mem.write_bytes!(kernel_gpa, payload)
-
-  # 6. Populate E820 memory map inside boot_params
+  # 5. Populate E820 memory map inside boot_params
   e820 = build_e820_map(mem.low_ram_size, mem.high_ram_size, true)
   count = if e820.size < E820_MAX_ENTRIES then e820.size else E820_MAX_ENTRIES end
   _ = try mem.write_u8!(BOOT_PARAMS_GPA + BP_OFF_E820_ENTRIES, count.to_u8)
@@ -417,6 +443,22 @@ def populate_boot_params_common!(
   Ok(Unit)
 end
 
+def populate_boot_params_common!(
+  mut mem: memory.GuestMemory,
+  kbytes: Array[UInt8],
+  info: BzImageInfo,
+  cmdline: StrView,
+  kernel_gpa: UInt64,
+  initrd_gpa: UInt64,
+  initrd_size: UInt64,
+  acpi_rsdp_gpa: UInt64
+) -> Result[Unit, String]
+  _ = try populate_boot_params_header_and_e820!(mut mem, kbytes, cmdline, initrd_gpa, initrd_size, acpi_rsdp_gpa)
+  # Copy protected-mode / 64-bit kernel payload to kernel_gpa via single bulk copy
+  _ = try mem.copy_to_guest!(kernel_gpa, kvm_abi.ptr_offset(kbytes.as_ptr, info.setup_bytes), info.payload_size)
+  Ok(Unit)
+end
+
 pub def load_linux_bzimage!(
   mut mem: memory.GuestMemory,
   mut vcpu: kvm.KvmVcpu,
@@ -425,22 +467,20 @@ pub def load_linux_bzimage!(
   initrd_path: StrView = "",
   acpi_rsdp_gpa: UInt64 = ACPI_RSDP_GPA
 ) -> Result[LinuxBootResult, String]
-  kbytes = match fs.read_bytes(kernel_path)
-    when Ok(b) then b
-    when Err(e) then return Err("failed to read kernel #{kernel_path}: #{e.message}")
-  end
-  info = try parse_bzimage_header(kbytes)
+  # Zero-copy cold-boot: read ONLY first 4 KiB setup header, then pread kernel & initrd straight into GuestMemory!
+  kernel_file_size = try query_file_size(kernel_path)
+  hdr_bytes = try read_file_prefix(kernel_path, 4096_u64)
+  info = try parse_bzimage_header_with_size(hdr_bytes, kernel_file_size)
   kernel_gpa = choose_kernel_load_gpa(info, mem.low_ram_size)
 
-  # Optional initrd loading placed high in low RAM strictly above kernel init_size!
+  # Stream protected-mode / 64-bit kernel payload directly into GuestMemory via pread
+  _ = try mem.load_file_slice_at!(kernel_gpa, kernel_path, info.setup_bytes, info.payload_size)
+
+  # Optional initrd streamed directly into GuestMemory via pread
   initrd_gpa = 0_u64
   initrd_size = 0_u64
   if !initrd_path.empty?
-    ibytes = match fs.read_bytes(initrd_path)
-      when Ok(b) then b
-      when Err(e) then return Err("failed to read initrd #{initrd_path}: #{e.message}")
-    end
-    initrd_size = ibytes.size
+    initrd_size = try query_file_size(initrd_path)
     if initrd_size > 0_u64
       min_safe = compute_min_initrd_gpa(kernel_gpa, info)
       ceil = compute_initrd_ceiling(info, mem.low_ram_size)
@@ -449,11 +489,11 @@ pub def load_linux_bzimage!(
         return Err("initrd (#{initrd_size} bytes) does not fit safely above kernel init_size (min=#{min_safe}, low_ram=#{mem.low_ram_size})")
       end
       initrd_gpa = gpa_opt.unwrap
-      _ = try mem.write_bytes!(initrd_gpa, ibytes)
+      _ = try mem.load_file_slice_at!(initrd_gpa, initrd_path, 0_u64, initrd_size)
     end
   end
 
-  _ = try populate_boot_params_common!(mut mem, kbytes, info, cmdline, kernel_gpa, initrd_gpa, initrd_size, acpi_rsdp_gpa)
+  _ = try populate_boot_params_header_and_e820!(mut mem, hdr_bytes, cmdline, initrd_gpa, initrd_size, acpi_rsdp_gpa)
 
   entry_rip = linux_entry64_rip(kernel_gpa)
   _ = try x86_cpu.setup_long_mode_64!(
@@ -543,43 +583,37 @@ pub def load_uefi_firmware!(
   smbios_tables: acpi.SmbiosTables,
   mut boot_info: devices.HyperionBootInfoPort
 ) -> Result[UefiLoadResult, String]
-  code_bytes = match fs.read_bytes(code_path)
-    when Ok(b) then b
-    when Err(e) then return Err("failed to read UEFI CODE #{code_path}: #{e.message}")
-  end
-  if code_bytes.size == 0_u64
+  raw_code_len = try query_file_size(code_path)
+  if raw_code_len == 0_u64
     return Err("UEFI CODE image is empty")
   end
-  code_size = memory.align_up_4k(code_bytes.size)
+  code_size = memory.align_up_4k(raw_code_len)
   if code_size > 33_554_432_u64
     return Err("UEFI CODE image exceeds 32 MiB ceiling")
   end
   code_gpa = memory.uefi_flash_base(code_size)
 
-  # 1. Allocate RO firmware CODE memslot at top of 4 GiB, load bytes, register with KVM
+  # 1. Allocate RO firmware CODE memslot at top of 4 GiB, stream directly via pread, register with KVM
   code_slot_idx = try mem.add_firmware_ro_slot!(code_gpa, code_size, "uefi-code")
-  _ = try mem.write_bytes!(code_gpa, code_bytes)
+  _ = try mem.load_file_slice_at!(code_gpa, code_path, 0_u64, raw_code_len)
   match mem.slot_at(code_slot_idx)
     when Some(slot) then _ = try vm.register_memslot(slot)
     when None then return Err("internal error: missing UEFI CODE memslot")
   end
 
-  # 2. Optional per-VM RW firmware VARS memslot directly below CODE
+  # 2. Optional per-VM RW firmware VARS memslot directly below CODE (zero-copy pread)
   vars_gpa = 0_u64
   vars_size = 0_u64
   if !vars_path.empty?
-    vars_bytes = match fs.read_bytes(vars_path)
-      when Ok(b) then b
-      when Err(e) then return Err("failed to read UEFI VARS #{vars_path}: #{e.message}")
-    end
-    if vars_bytes.size > 0_u64
-      vars_size = memory.align_up_4k(vars_bytes.size)
+    raw_vars_len = try query_file_size(vars_path)
+    if raw_vars_len > 0_u64
+      vars_size = memory.align_up_4k(raw_vars_len)
       if code_size + vars_size > 67_108_864_u64
         return Err("UEFI CODE + VARS exceeds 64 MiB ceiling")
       end
       vars_gpa = uefi_vars_base(code_size, vars_size)
       vars_slot_idx = try mem.add_firmware_rw_slot!(vars_gpa, vars_size, "uefi-vars")
-      _ = try mem.write_bytes!(vars_gpa, vars_bytes)
+      _ = try mem.load_file_slice_at!(vars_gpa, vars_path, 0_u64, raw_vars_len)
       match mem.slot_at(vars_slot_idx)
         when Some(vslot) then _ = try vm.register_memslot(vslot)
         when None then return Err("internal error: missing UEFI VARS memslot")
@@ -707,22 +741,19 @@ pub def load_uefi_with_pflash!(
   bootorder: StrView = "",
   vars_read_only: Bool = false
 ) -> Result[UefiPflashLoadResult, String]
-  code_bytes = match fs.read_bytes(code_path)
-    when Ok(b) then b
-    when Err(e) then return Err("failed to read UEFI CODE #{code_path}: #{e.message}")
-  end
-  if code_bytes.size == 0_u64
+  raw_code_len = try query_file_size(code_path)
+  if raw_code_len == 0_u64
     return Err("UEFI CODE image is empty")
   end
-  code_size = memory.align_up_4k(code_bytes.size)
+  code_size = memory.align_up_4k(raw_code_len)
   if code_size > 33_554_432_u64
     return Err("UEFI CODE image exceeds 32 MiB ceiling")
   end
   code_gpa = memory.uefi_flash_base(code_size)
 
-  # 1. Register RO firmware CODE memslot at top of 4 GiB
+  # 1. Register RO firmware CODE memslot at top of 4 GiB (zero-copy pread)
   code_slot_idx = try mem.add_firmware_ro_slot!(code_gpa, code_size, "uefi-code")
-  _ = try mem.write_bytes!(code_gpa, code_bytes)
+  _ = try mem.load_file_slice_at!(code_gpa, code_path, 0_u64, raw_code_len)
   match mem.slot_at(code_slot_idx)
     when Some(slot) then _ = try vm.register_memslot(slot)
     when None then return Err("internal error: missing UEFI CODE memslot")

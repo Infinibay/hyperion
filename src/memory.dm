@@ -187,6 +187,12 @@ pub struct MappedSlotResult
   created_new: Bool
 end
 
+pub struct SparseRamChunk
+  slot_id: UInt32
+  gpa: UInt64
+  data: Array[UInt8]
+end
+
 pub struct MemSlot
   slot_id: UInt32
   gpa: UInt64
@@ -739,30 +745,117 @@ impl GuestMemory
       _ = kvm_abi.close_fd(fd)
       return Err("Failed to determine file size of #{path} (rc=#{fsize})")
     end
-    len = fsize.to_u64
-    if len == 0_u64
+    _ = kvm_abi.close_fd(fd)
+    load_file_slice_at!(gpa, path, 0_u64, fsize.to_u64)
+  end
+
+  # Zero-copy pread loader: streams `len` bytes from `file_offset` in `path` directly
+  # into the GuestMemory slot `host_ptr` at `gpa` (zero intermediate heap Array allocation).
+  pub def load_file_slice_at!(
+    gpa: UInt64,
+    path: StrView,
+    file_offset: UInt64,
+    len: UInt64
+  ) -> Result[UInt64, String]
+    return Ok(0_u64) if len == 0_u64
+    fd = kvm_abi.open_ro(path)
+    return Err("Failed to open file #{path} (rc=#{fd})") if fd < 0_i32
+
+    fsize = kvm_abi.file_size(fd)
+    if fsize < 0
       _ = kvm_abi.close_fd(fd)
-      return Ok(0_u64)
+      return Err("Failed to determine file size of #{path} (rc=#{fsize})")
+    end
+    total_fsize = fsize.to_u64
+    if file_offset > total_fsize || len > total_fsize - file_offset
+      _ = kvm_abi.close_fd(fd)
+      return Err("File slice [#{file_offset}, +#{len}) out of bounds for #{path} (size=#{total_fsize})")
     end
 
     dst = match host_ptr_for_gpa(gpa, len)
       when Some(p) then p
       when None
         _ = kvm_abi.close_fd(fd)
-        return Err("File #{path} (#{len} bytes) does not fit at GPA #{gpa}")
+        return Err("File slice #{path} (#{len} bytes) does not fit at GPA #{gpa}")
     end
 
     loaded = 0_u64
     while loaded < len
-      n = kvm_abi.pread_fd(fd, kvm_abi.ptr_offset(dst, loaded), len - loaded, loaded)
+      n = kvm_abi.pread_fd(fd, kvm_abi.ptr_offset(dst, loaded), len - loaded, file_offset + loaded)
       if n <= 0
         _ = kvm_abi.close_fd(fd)
-        return Err("pread failed while loading #{path} at offset #{loaded} (rc=#{n})")
+        return Err("pread failed while loading #{path} at offset #{file_offset + loaded} (rc=#{n})")
       end
       loaded += n.to_u64
     end
     _ = kvm_abi.close_fd(fd)
     Ok(loaded)
+  end
+
+  def page_nonzero?(base: RawPtr, page_off: UInt64) -> Bool
+    w = 0_u64
+    while w < PAGE_SIZE_4K
+      return true if kvm_abi.mem_read_u64(base, page_off + w) != 0_u64
+      w += 8_u64
+    end
+    false
+  end
+
+  # Fast sparse non-zero page scanner: scans RAM slots in 4 KiB pages using 64-bit word
+  # checks to skip untouched zero pages in microseconds and coalesces contiguous non-zero
+  # pages into compact chunks copied via a single bulk mem_copy.
+  pub def collect_nonzero_ram_chunks(max_scan_bytes: UInt64 = 0_u64) -> Result[Array[SparseRamChunk], String]
+    mut chunks = Array[SparseRamChunk].new
+    mut scanned_total = 0_u64
+    si = 0_u64
+    while si < @slots.size
+      s = @slots[si]
+      if s.ram? && !Ffi.null?(s.host_ptr) && s.size >= PAGE_SIZE_4K
+        slot_limit = s.size
+        if max_scan_bytes > 0_u64
+          break if scanned_total >= max_scan_bytes
+          rem_budget = max_scan_bytes - scanned_total
+          if rem_budget < slot_limit
+            slot_limit = align_down_4k(rem_budget)
+          end
+        end
+
+        mut off = 0_u64
+        mut in_run = false
+        mut run_start = 0_u64
+        while off + PAGE_SIZE_4K <= slot_limit
+          nz = page_nonzero?(s.host_ptr, off)
+          if nz
+            if !in_run
+              in_run = true
+              run_start = off
+            end
+          else
+            if in_run
+              run_len = off - run_start
+              mut buf = Array[UInt8].new
+              buf.resize!(run_len)
+              kvm_abi.mem_copy(buf.as_mut_ptr, 0_u64, kvm_abi.ptr_offset(s.host_ptr, run_start), 0_u64, run_len)
+              chunks.push!(SparseRamChunk.new(slot_id: s.slot_id, gpa: s.gpa + run_start, data: buf))
+              in_run = false
+            end
+          end
+          off += PAGE_SIZE_4K
+        end
+
+        if in_run
+          run_len = off - run_start
+          mut buf = Array[UInt8].new
+          buf.resize!(run_len)
+          kvm_abi.mem_copy(buf.as_mut_ptr, 0_u64, kvm_abi.ptr_offset(s.host_ptr, run_start), 0_u64, run_len)
+          chunks.push!(SparseRamChunk.new(slot_id: s.slot_id, gpa: s.gpa + run_start, data: buf))
+        end
+
+        scanned_total += off
+      end
+      si += 1_u64
+    end
+    Ok(chunks)
   end
 
   pub def reclaim_pages!(gpa: UInt64, len: UInt64) -> Result[Unit, String]

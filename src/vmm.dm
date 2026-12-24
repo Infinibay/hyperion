@@ -220,6 +220,22 @@ impl VmConfig
     @sandbox = enabled
   end
 
+  # Ultra-fast cold-boot microVM preset (strips TPM/GPU2D/Audio/Balloon/Tablet/Q35 overhead)
+  pub def microvm(
+    name: StrView = "hyperion-microvm",
+    vcpus: UInt32 = 1_u32,
+    ram_mib: UInt64 = 128_u64
+  ) -> VmConfig
+    mut cfg = VmConfig.new_default(name, vcpus, ram_mib)
+    cfg.use_q35 = false
+    cfg.enable_tpm = false
+    cfg.enable_gpu_2d = false
+    cfg.enable_audio = false
+    cfg.enable_balloon = false
+    cfg.enable_tablet = false
+    cfg
+  end
+
   pub def with_q35!(enabled: Bool = true)
     @use_q35 = enabled
   end
@@ -1332,30 +1348,17 @@ impl VirtualMachine
   end
 
   pub def capture_live_snapshot!(snap_id: StrView, out_path: StrView) -> Result[String, String]
+    t0 = Clock.monotonic_ns
     vm_hash = snap.fnv1a_64(@config.vm_id.as_bytes.to_array, 0_u64)
-    mut s = snap.VmSnapshot.new_empty(snap_id, vm_hash, Clock.monotonic_ns.to_u64)
+    mut s = snap.VmSnapshot.new_empty(snap_id, vm_hash, t0.to_u64)
     s.crash_consistent_ok = true
 
     vi = 0_u64
     while vi < @vcpus.size
       regs = try @vcpus[vi].get_regs
       sregs = try @vcpus[vi].get_sregs
-      mut vs = snap.VcpuSnapshotState.new_default(vi.to_u32)
-      vs.rip = regs.rip
-      vs.rsp = regs.rsp
-      vs.rbp = regs.rbp
-      vs.rax = regs.rax
-      vs.rbx = regs.rbx
-      vs.rcx = regs.rcx
-      vs.rdx = regs.rdx
-      vs.rflags = regs.rflags
-      vs.cr0 = sregs.cr0
-      vs.cr3 = sregs.cr3
-      vs.cr4 = sregs.cr4
-      vs.efer = sregs.efer
-      vs.cs_base = sregs.cs.base
-      vs.cs_selector = sregs.cs.selector
-      vs.apic_base = sregs.apic_base
+      mp = @vcpus[vi].get_mp_state.unwrap_or(0_u32)
+      vs = snap.VcpuSnapshotState.from_kvm(vi.to_u32, regs, sregs, mp)
       s.add_vcpu!(vs)
       vi += 1_u64
     end
@@ -1370,12 +1373,57 @@ impl VirtualMachine
     end
     _ = try s.devices.register!("serial-boot-ring", "obs.boot_ring", 1_u32, ring_bytes)
 
-    # Capture first 4 KiB of low RAM from live guest memory
-    low_sample = try @mem.read_bytes(0_u64, 4096_u64)
-    _ = try s.add_ram_region!(0_u32, 0_u64, low_sample, 0_u64)
-
+    # Capture ALL non-zero 4 KiB RAM pages via fast bulk sparse scanner
+    ram_bytes = try s.capture_sparse_ram!(@mem, 0_u64)
     written = try s.save_to_file!(out_path)
-    Ok("{\"snapshot_id\":\"#{snap_id}\",\"path\":\"#{out_path}\",\"bytes\":#{written},\"vcpus\":#{@vcpus.size}}")
+    dt_ns = Clock.monotonic_ns - t0
+    capture_us = if dt_ns > 0 then (dt_ns / 1000).to_u64 else 0_u64 end
+    Ok("{\"snapshot_id\":\"#{snap_id}\",\"path\":\"#{out_path}\",\"bytes\":#{written},\"vcpus\":#{@vcpus.size},\"ram_bytes\":#{ram_bytes},\"capture_us\":#{capture_us}}")
+  end
+
+  pub def restore_live_snapshot!(snap_path: StrView) -> Result[String, String]
+    t0 = Clock.monotonic_ns
+    s = try snap.load_snapshot_from_file(snap_path)
+    if s.vcpus.size > @vcpus.size
+      return Err("snapshot has #{s.vcpus.size} vCPUs but target VM only has #{@vcpus.size}")
+    end
+
+    # 1. Restore all sparse RAM regions directly into live KVM guest memory
+    ram_bytes = try s.restore_ram_into!(mut @mem)
+
+    # 2. Restore full KVM vCPU sregs, regs, and mp_state
+    vi = 0_u64
+    while vi < s.vcpus.size
+      vs = s.vcpus[vi]
+      _ = try @vcpus[vi].set_sregs(vs.to_kvm_sregs)
+      _ = try @vcpus[vi].set_regs(vs.to_kvm_regs)
+      _ = @vcpus[vi].set_mp_state(vs.mp_state)
+      vi += 1_u64
+    end
+
+    # 3. Restore early-boot serial ring buffer if present
+    match s.devices.find("serial-boot-ring")
+      when Some(dev)
+        @boot_ring.clear!
+        bi = 0_u64
+        while bi < dev.payload.size
+          @boot_ring.write_byte!(dev.payload[bi])
+          bi += 1_u64
+        end
+      when None then nil
+    end
+
+    # 4. Post-restore hygiene: bump HyperBus session_epoch if active & clear ACPI poweroff latch
+    if @hbus_regions.size > 0_u64
+      @hbus_regions[0].layout.session_epoch += 1_u64
+      _ = publish_live_telemetry!
+    end
+    @acpi_pm = devices.AcpiPm.create
+    @state = VmRunState::Running
+
+    dt_ns = Clock.monotonic_ns - t0
+    restore_us = if dt_ns > 0 then (dt_ns / 1000).to_u64 else 0_u64 end
+    Ok("{\"snapshot_id\":\"#{s.snapshot_id}\",\"path\":\"#{snap_path}\",\"vcpus\":#{s.vcpus.size},\"ram_bytes\":#{ram_bytes},\"restore_us\":#{restore_us}}")
   end
 
   pub def virtio_mem_span -> virtio.VirtioMemSpan

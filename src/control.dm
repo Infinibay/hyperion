@@ -91,6 +91,7 @@ pub enum HyperionCtlCommand =
   VmMetrics |
   VmConsoleTail |
   VmSnapshot(String, String) |
+  VmRestore(String) |
   VmHyperbusInfo |
   VmInjectInput(InputCmdParams)
 
@@ -291,6 +292,12 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
       return Err("vm.snapshot requires non-empty 'path'")
     end
     HyperionCtlCommand::VmSnapshot(sid.to_string, spath.to_string)
+  elsif op == "vm.restore"
+    rpath = json.get_str(raw, "path") ?? ""
+    if rpath.empty?
+      return Err("vm.restore requires non-empty 'path'")
+    end
+    HyperionCtlCommand::VmRestore(rpath.to_string)
   elsif op == "vm.hyperbus_info"
     HyperionCtlCommand::VmHyperbusInfo
   else
@@ -628,6 +635,14 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       match vm.capture_live_snapshot!(snap_id, out_path)
         when Ok(payload)
           HyperionCtlResponse.success(req.id, payload, "SNAPSHOT_SAVED", payload)
+        when Err(e)
+          HyperionCtlResponse.failure(req.id, e)
+      end
+
+    when HyperionCtlCommand::VmRestore(snap_path)
+      match vm.restore_live_snapshot!(snap_path)
+        when Ok(payload)
+          HyperionCtlResponse.success(req.id, payload, "SNAPSHOT_RESTORED", payload)
         when Err(e)
           HyperionCtlResponse.failure(req.id, e)
       end

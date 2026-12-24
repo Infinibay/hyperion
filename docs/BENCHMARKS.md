@@ -27,6 +27,9 @@ Reproducible performance measurements comparing **bare-metal Linux** against a l
 | **RAM Bandwidth** (256 MiB × 20 `memcpy`) | `2.00 GB/s` | `2.25 GB/s` | **~99–100%** | Within host boost/scheduling variance |
 | **Disk Seq Write** (`256 MiB O_DIRECT`) | `1.6 GB/s` | `1.8 GB/s` | **~95–100%** *(burst)* | Pure-Demantoid QCOW2 v3 (`cache=writeback`) over VirtIO-Blk |
 | **3D GPU (Zink OpenGL → Helios Vulkan 1.3)** (`glxgears`, `vblank_mode=0`) | Native RTX A5000 | **`1,424.5 FPS`** | **~85–95%** *(GPU-bound)* | `Infinibay Helios (NVIDIA RTX A5000)`, `COHERENT_SHM` |
+| **MicroVM Cold Boot** (`VmConfig.microvm`, 64-bit guest → first COM1) | — | **`23.91 ms`** | — | Zero-copy `pread_fd` boot path (`spec/cold_boot_snapshot_restore_spec.dm`) |
+| **Live Sparse Snapshot Capture** (64 MiB VM → `.hsnp` on disk) | — | **`6.39 ms`** | — | 64-bit word sparse non-zero page scan + bulk `mem_copy` |
+| **Live `/dev/kvm` Snapshot Restore** (`.hsnp` → fresh VM → resumed at `RIP`) | — | **`1.54 ms`** | — | Full `KvmSregs`/`KvmRegs`/`mp_state` + sparse RAM + HyperBus `session_epoch` bump |
 | **Full Live `/dev/kvm` Self-Test** (10 suites incl. 2-vCPU SMP + 2,000 OVMF UEFI exits) | — | **`0.512 s`** (`0.322 s` user) | — | `./build/hyperion self-test` |
 
 ---

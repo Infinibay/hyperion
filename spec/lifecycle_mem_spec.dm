@@ -18,6 +18,7 @@ module HyperionLifecycleMemSpec
 import std.test
 import std.io.fs as fs
 import src.kvm_abi as kvm_abi
+import src.memory as gmem
 import src.snapshot as snap
 import src.migration as mig
 import src.mem_elastic as mem
@@ -181,6 +182,90 @@ describe "LIFE-04: Full VM Snapshot Engine" do
     expect(s.encode_binary.err?).to_be_true
     s.crash_consistent_ok = true
     expect(s.encode_binary.ok?).to_be_true
+  end
+
+  it "streams zero-copy pread file slices, scans sparse non-zero RAM chunks, and round-trips full KvmRegs/KvmSregs" do
+    # 1. Zero-copy load_file_slice_at! test
+    slice_path = "/tmp/hyperion_slice_test.bin"
+    mut fdata = Array[UInt8].new
+    i = 0_u64
+    while i < 8192_u64
+      fdata.push!((i & 0xFF_u64).to_u8)
+      i += 1_u64
+    end
+    expect(fs.write_bytes(slice_path, fdata.as_bytes).ok?).to_be_true
+
+    mem_res = gmem.GuestMemory.allocate_ram(4_u64 * 1_048_576_u64)
+    expect(mem_res.ok?).to_be_true
+    mut gm = mem_res.unwrap
+
+    loaded_res = gm.load_file_slice_at!(0x0010_0000_u64, slice_path, 4096_u64, 4096_u64)
+    _ = fs.remove_file(slice_path)
+    expect(loaded_res).to_be_ok_eq(4096_u64)
+    expect(gm.read_u8(0x0010_0000_u64)).to_be_ok_eq(0_u8)
+    expect(gm.read_u8(0x0010_0001_u64)).to_be_ok_eq(1_u8)
+    expect(gm.read_u8(0x0010_00FF_u64)).to_be_ok_eq(255_u8)
+
+    # 2. Sparse non-zero RAM scanner (4 MiB RAM with 2 non-contiguous runs: 1 page at 1 MiB + 2 contiguous pages at 2 MiB)
+    expect(gm.write_u64!(0x0020_0000_u64, 0x1111_2222_3333_4444_u64).ok?).to_be_true
+    expect(gm.write_u64!(0x0020_1000_u64, 0x5555_6666_7777_8888_u64).ok?).to_be_true
+    chunks_res = gm.collect_nonzero_ram_chunks(0_u64)
+    expect(chunks_res.ok?).to_be_true
+    chunks = chunks_res.unwrap
+    expect(chunks.size).to_eq(2_u64)
+    expect(chunks[0_u64].gpa).to_eq(0x0010_0000_u64)
+    expect(chunks[0_u64].data.size).to_eq(4096_u64)
+    expect(chunks[1_u64].gpa).to_eq(0x0020_0000_u64)
+    expect(chunks[1_u64].data.size).to_eq(8192_u64)
+
+    # 3. Full KvmRegs + KvmSregs + sparse RAM capture -> save_to_file! -> load_snapshot_from_file -> restore_ram_into!
+    mut regs = kvm_abi.zero_regs
+    regs.rip = 0xFFFF_8000_1234_5678_u64
+    regs.rsi = 0x7000_u64
+    regs.rdi = 0x9000_u64
+    regs.r8 = 0x8888_u64
+    regs.r15 = 0xF15F_1500_u64
+    mut sregs = kvm_abi.zero_sregs
+    sregs.cr0 = 0x8005_0033_u64
+    sregs.cr3 = 0x0000_9000_u64
+    sregs.cr8 = 0x4_u64
+    sregs.efer = 0x500_u64
+    sregs.cs.selector = 0x08_u16
+    sregs.cs.l = 1_u8
+    sregs.gdt.base = 0x0500_u64
+    sregs.gdt.limit = 0x27_u16
+
+    mut full_snap = snap.VmSnapshot.new_empty("sparse-kvm-01", 0x9999_u64, 2_000_000_u64)
+    full_snap.add_vcpu!(snap.VcpuSnapshotState.from_kvm(0_u32, regs, sregs, 0_u32))
+    cap_res = full_snap.capture_sparse_ram!(gm, 0_u64)
+    expect(cap_res).to_be_ok_eq(12288_u64)
+
+    sparse_path = "/tmp/hyperion_sparse_snap.hsn"
+    expect(full_snap.save_to_file!(sparse_path).ok?).to_be_true
+    reloaded_res = snap.load_snapshot_from_file(sparse_path)
+    _ = fs.remove_file(sparse_path)
+    expect(reloaded_res.ok?).to_be_true
+    reloaded = reloaded_res.unwrap
+
+    r_regs = reloaded.vcpus[0_u64].to_kvm_regs
+    r_sregs = reloaded.vcpus[0_u64].to_kvm_sregs
+    expect(r_regs.rip).to_eq(0xFFFF_8000_1234_5678_u64)
+    expect(r_regs.rsi).to_eq(0x7000_u64)
+    expect(r_regs.r15).to_eq(0xF15F_1500_u64)
+    expect(r_sregs.cr3).to_eq(0x0000_9000_u64)
+    expect(r_sregs.cs.selector).to_eq(0x08_u16)
+    expect(r_sregs.cs.l).to_eq(1_u8)
+    expect(r_sregs.gdt.base).to_eq(0x0500_u64)
+    expect(r_sregs.gdt.limit).to_eq(0x27_u16)
+
+    gm2_res = gmem.GuestMemory.allocate_ram(4_u64 * 1_048_576_u64)
+    expect(gm2_res.ok?).to_be_true
+    mut gm2 = gm2_res.unwrap
+    expect(reloaded.restore_ram_into!(mut gm2)).to_be_ok_eq(12288_u64)
+    expect(gm2.read_u64(0x0020_0000_u64)).to_be_ok_eq(0x1111_2222_3333_4444_u64)
+    expect(gm2.read_u64(0x0020_1000_u64)).to_be_ok_eq(0x5555_6666_7777_8888_u64)
+    gm.close!
+    gm2.close!
   end
 end
 

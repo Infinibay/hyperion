@@ -110,6 +110,8 @@ Measured live on AMD Threadripper PRO 3975WX + NVIDIA RTX A5000 comparing bare-m
 | **RAM Bandwidth** (`256 MiB × 20 memcpy`) | `2.00 GB/s` | `2.25 GB/s` | **~99–100%** |
 | **Disk Seq Write** (`256 MiB O_DIRECT`, QCOW2) | `1.6 GB/s` | `1.8 GB/s` | **~95–100%** *(burst)* |
 | **3D GPU (Helios Vulkan/Zink)** (`glxgears`) | RTX A5000 | **`1,424.5 FPS`** | **~85–95%** *(GPU-bound)* |
+| **MicroVM Cold Boot** (64-bit guest → COM1) | — | **`23.91 ms`** | Zero-copy `pread` boot |
+| **Live `/dev/kvm` Snapshot Save / Restore** | — | **`6.39 ms` / `1.54 ms`** | Sparse RAM + full vCPU |
 | **Live `/dev/kvm` Self-Test** (10 suites + OVMF) | — | **`0.512 s`** | 10/10 PASS |
 
 ---

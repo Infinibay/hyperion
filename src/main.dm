@@ -39,6 +39,7 @@ def print_usage
   puts("")
   puts("Usage:")
   puts("  hyperion run --spec <spec.json> [--ctl-sock <unix.sock>] [--pidfile <file.pid>] [--daemonize] [--serial-stdout] [--sandbox]")
+  puts("  hyperion restore --spec <spec.json> --snapshot <file.hsnp> [--ctl-sock <unix.sock>] [--pidfile <file.pid>] [--daemonize] [--serial-stdout] [--sandbox]")
   puts("  hyperion probe")
   puts("  hyperion self-test")
   puts("  hyperion img <create|info|check|resize|snapshot|rebase|compact|convert> <path> [raw|qcow2] [size_mib] [extra]")
@@ -693,6 +694,7 @@ end
 
 struct RunCliOpts
   spec_path: String
+  snapshot_path: String
   ctl_sock_override: String
   pidfile_override: String
   daemonize: Bool
@@ -702,6 +704,7 @@ end
 
 def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
   spec_path = "".to_string
+  snapshot_path = "".to_string
   ctl_sock = "".to_string
   pidfile = "".to_string
   daemonize = false
@@ -716,6 +719,12 @@ def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
       i += 2_u64
     elsif arg.starts_with?("--spec=")
       spec_path = arg.slice(7, arg.size.to_int).to_string
+      i += 1_u64
+    elsif arg == "--snapshot" && i + 1_u64 < argv.size
+      snapshot_path = argv[i + 1_u64].to_string
+      i += 2_u64
+    elsif arg.starts_with?("--snapshot=")
+      snapshot_path = arg.slice(11, arg.size.to_int).to_string
       i += 1_u64
     elsif arg == "--ctl-sock" && i + 1_u64 < argv.size
       ctl_sock = argv[i + 1_u64].to_string
@@ -751,6 +760,7 @@ def parse_run_cli_opts(argv: Array[String]) -> Result[RunCliOpts, String]
   end
   Ok(RunCliOpts.new(
     spec_path: take spec_path,
+    snapshot_path: take snapshot_path,
     ctl_sock_override: take ctl_sock,
     pidfile_override: take pidfile,
     daemonize: daemonize,
@@ -1331,8 +1341,23 @@ def cmd_run_spec(argv: Array[String]) -> Int32
     end
   end
 
-  # Boot firmware or direct Linux kernel
-  if !uefi_code.empty?
+  # Restore from snapshot OR boot firmware / direct Linux kernel
+  if !opts.snapshot_path.empty?
+    match vm.restore_live_snapshot!(opts.snapshot_path)
+      when Ok(_) then nil
+      when Err(e)
+        eputs("hyperion restore: failed to restore snapshot '#{opts.snapshot_path}': #{e}")
+        if ctl_box.size > 0_u64
+          ctl_box[0].close!
+        end
+        vm.shutdown_cleanup!
+        if ready_wfd >= 0_i32
+          _ = kvm_abi.fd_write_all(ready_wfd, "E".as_bytes)
+          _ = kvm_abi.close_fd(ready_wfd)
+        end
+        return 1_i32
+    end
+  elsif !uefi_code.empty?
     match vm.boot_uefi!(uefi_code, uefi_vars)
       when Ok(_) then nil
       when Err(e)
@@ -1420,6 +1445,18 @@ def main -> Int32
   end
   sub = argv[1]
   if sub == "run"
+    cmd_run_spec(argv)
+  elsif sub == "restore"
+    match parse_run_cli_opts(argv)
+      when Ok(o)
+        if o.snapshot_path.empty?
+          eputs("hyperion restore: missing required --snapshot <file.hsnp>")
+          return 2_i32
+        end
+      when Err(e)
+        eputs("hyperion restore: #{e}")
+        return 2_i32
+    end
     cmd_run_spec(argv)
   elsif sub == "probe"
     cmd_probe
