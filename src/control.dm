@@ -12,6 +12,8 @@ import std.io.path as fspath
 import std.os.sys
 import kvm_abi
 import vmm
+import net_firewall
+import net_pipeline
 import x86_cpu
 import devices
 
@@ -93,7 +95,12 @@ pub enum HyperionCtlCommand =
   VmSnapshot(String, String) |
   VmRestore(String) |
   VmHyperbusInfo |
-  VmInjectInput(InputCmdParams)
+  VmInjectInput(InputCmdParams) |
+  NetFirewallStats |
+  NetFirewallAuditTail(UInt64) |
+  NetFirewallSetPolicy(Bool, Bool) |
+  NetQuotaUpdate(UInt64, UInt64, UInt64, Bool, Bool) |
+  NetRateLimitUpdate(UInt64, UInt64, UInt64, UInt64, UInt64)
 
 pub struct HyperionCtlRequest
   id: String
@@ -300,6 +307,29 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
     HyperionCtlCommand::VmRestore(rpath.to_string)
   elsif op == "vm.hyperbus_info"
     HyperionCtlCommand::VmHyperbusInfo
+  elsif op == "net.firewall.stats"
+    HyperionCtlCommand::NetFirewallStats
+  elsif op == "net.firewall.audit_tail"
+    lim = (json.get_i64(raw, "limit") ?? 64).to_u64
+    HyperionCtlCommand::NetFirewallAuditTail(lim)
+  elsif op == "net.firewall.set_policy"
+    def_deny = json.get_bool(raw, "default_deny") ?? false
+    block_quic = json.get_bool(raw, "block_quic_443") ?? false
+    HyperionCtlCommand::NetFirewallSetPolicy(def_deny, block_quic)
+  elsif op == "net.quota.update"
+    tx_lim = (json.get_i64(raw, "tx_limit_bytes") ?? 0).to_u64
+    rx_lim = (json.get_i64(raw, "rx_limit_bytes") ?? 0).to_u64
+    tot_lim = (json.get_i64(raw, "total_limit_bytes") ?? 0).to_u64
+    alert_only = json.get_bool(raw, "alert_only") ?? false
+    reset_usage = json.get_bool(raw, "reset_usage") ?? false
+    HyperionCtlCommand::NetQuotaUpdate(tx_lim, rx_lim, tot_lim, alert_only, reset_usage)
+  elsif op == "net.qos.update"
+    tx_bps = (json.get_i64(raw, "tx_bytes_per_sec") ?? 0).to_u64
+    rx_bps = (json.get_i64(raw, "rx_bytes_per_sec") ?? 0).to_u64
+    max_pps = (json.get_i64(raw, "max_tx_pps") ?? 0).to_u64
+    max_syn = (json.get_i64(raw, "max_syn_pps") ?? 0).to_u64
+    max_bum = (json.get_i64(raw, "max_bum_pps") ?? 0).to_u64
+    HyperionCtlCommand::NetRateLimitUpdate(tx_bps, rx_bps, max_pps, max_syn, max_bum)
   else
     return Err("unknown HyperionCtl op '#{op}'")
   end
@@ -687,6 +717,51 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       jb.kv_str!("kind", p.kind)
       jb.kv_i64!("pending_events", (vm.input.pending_count + vm.input_kbd.pending_count).to_int)
       HyperionCtlResponse.success(req.id, jb.finish_object!)
+
+    when HyperionCtlCommand::NetFirewallStats
+      if vm.net_devices.size == 0_u64
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+      end
+      HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json)
+
+    when HyperionCtlCommand::NetFirewallAuditTail(limit)
+      if vm.net_devices.size == 0_u64
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+      end
+      entries = vm.net_devices[0].pipeline.firewall.audit_tail_json(limit)
+      arr = json.JsonArrayBuilder.new
+      ai = 0_u64
+      while ai < entries.size
+        arr.push_raw!(entries[ai])
+        ai += 1_u64
+      end
+      jb = json.JsonBuilder.object
+      jb.kv_i64!("count", entries.size.to_int)
+      jb.kv_raw!("entries", arr.finish!)
+      HyperionCtlResponse.success(req.id, jb.finish_object!)
+
+    when HyperionCtlCommand::NetFirewallSetPolicy(def_deny, block_quic)
+      if vm.net_devices.size == 0_u64
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+      end
+      pol = if def_deny then net_firewall.DefaultPolicy::DefaultDeny else net_firewall.DefaultPolicy::DefaultAllow end
+      vm.net_devices[0].pipeline.hot_reload_rules!(vm.net_devices[0].pipeline.firewall.rules, pol)
+      vm.net_devices[0].pipeline.firewall.set_strict_l7_guards!(block_quic, false, true)
+      HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json, "NET_FIREWALL_UPDATED", "{}")
+
+    when HyperionCtlCommand::NetQuotaUpdate(tx_lim, rx_lim, tot_lim, alert_only, reset_usage)
+      if vm.net_devices.size == 0_u64
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+      end
+      vm.net_devices[0].pipeline.update_quota!(tx_lim, rx_lim, tot_lim, alert_only, reset_usage)
+      HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json, "NET_QUOTA_UPDATED", "{}")
+
+    when HyperionCtlCommand::NetRateLimitUpdate(tx_bps, rx_bps, max_pps, max_syn, max_bum)
+      if vm.net_devices.size == 0_u64
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+      end
+      vm.net_devices[0].pipeline.update_rate_limits!(tx_bps, rx_bps, max_pps, max_syn, max_bum, kvm_abi.clock_monotonic_ns)
+      HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json, "NET_QOS_UPDATED", "{}")
   end
 end
 
@@ -1091,6 +1166,24 @@ pub struct VmSpec
   mac_address: String
   net_queues: UInt16
   net_vhost: Bool
+  net_model: String
+  net_assigned_ip: String
+  net_prefix_len: UInt32
+  net_gateway_ip: String
+  net_dns_ip: String
+  net_embedded_dhcp: Bool
+  net_anti_spoof: Bool
+  net_fw_enabled: Bool
+  net_fw_default_deny: Bool
+  net_fw_block_quic: Bool
+  net_quota_tx_bytes: UInt64
+  net_quota_rx_bytes: UInt64
+  net_quota_total_bytes: UInt64
+  net_rate_tx_bps: UInt64
+  net_rate_rx_bps: UInt64
+  net_rate_max_pps: UInt64
+  net_rate_max_syn_pps: UInt64
+  net_rate_max_bum_pps: UInt64
   uefi_firmware: String
   uefi_vars_path: String
   secure_boot: Bool
@@ -1192,6 +1285,24 @@ impl VmSpec
       mac_address: "52:54:00:48:59:01".to_string,
       net_queues: clamp_net_queues(vc.to_u64).to_u16,
       net_vhost: false,
+      net_model: "virtio-net".to_string,
+      net_assigned_ip: "".to_string,
+      net_prefix_len: 24_u32,
+      net_gateway_ip: "".to_string,
+      net_dns_ip: "".to_string,
+      net_embedded_dhcp: false,
+      net_anti_spoof: false,
+      net_fw_enabled: false,
+      net_fw_default_deny: false,
+      net_fw_block_quic: false,
+      net_quota_tx_bytes: 0_u64,
+      net_quota_rx_bytes: 0_u64,
+      net_quota_total_bytes: 0_u64,
+      net_rate_tx_bps: 0_u64,
+      net_rate_rx_bps: 0_u64,
+      net_rate_max_pps: 0_u64,
+      net_rate_max_syn_pps: 0_u64,
+      net_rate_max_bum_pps: 0_u64,
       uefi_firmware: "".to_string,
       uefi_vars_path: "".to_string,
       secure_boot: false,
@@ -1267,6 +1378,24 @@ impl VmSpec
 
     nq = if @net_queues > 0_u16 then @net_queues else clamp_net_queues(@cpu_cores.to_u64).to_u16 end
     cfg.with_net!(@tap_device, parse_mac_address(@mac_address), nq, @net_vhost && !@tap_device.empty?)
+    cfg.net_model = @net_model.to_string
+    cfg.net_assigned_ip = net_pipeline.parse_ipv4_str(@net_assigned_ip) ?? 0_u32
+    cfg.net_prefix_len = @net_prefix_len
+    cfg.net_gateway_ip = net_pipeline.parse_ipv4_str(@net_gateway_ip) ?? 0_u32
+    cfg.net_dns_ip = net_pipeline.parse_ipv4_str(@net_dns_ip) ?? 0_u32
+    cfg.net_embedded_dhcp = @net_embedded_dhcp
+    cfg.net_anti_spoof = @net_anti_spoof
+    cfg.net_fw_enabled = @net_fw_enabled
+    cfg.net_fw_default_deny = @net_fw_default_deny
+    cfg.net_fw_block_quic = @net_fw_block_quic
+    cfg.net_quota_tx_bytes = @net_quota_tx_bytes
+    cfg.net_quota_rx_bytes = @net_quota_rx_bytes
+    cfg.net_quota_total_bytes = @net_quota_total_bytes
+    cfg.net_rate_tx_bps = @net_rate_tx_bps
+    cfg.net_rate_rx_bps = @net_rate_rx_bps
+    cfg.net_rate_max_pps = @net_rate_max_pps
+    cfg.net_rate_max_syn_pps = @net_rate_max_syn_pps
+    cfg.net_rate_max_bum_pps = @net_rate_max_bum_pps
 
     bo = Array[String].new
     bi = 0_u64
@@ -1662,6 +1791,44 @@ impl VmSpec
         end
         if v = json.get_bool(net_raw, "vhost")
           spec.net_vhost = v
+        end
+        if v = json.get_str(net_raw, "model")
+          spec.net_model = v
+        end
+        match json.get_raw(net_raw, "ipConfig")
+          when Some(ip_raw)
+            if v = json.get_str(ip_raw, "assignedIp") then spec.net_assigned_ip = v end
+            if v = json.get_i64(ip_raw, "prefixLen") then spec.net_prefix_len = v.to_u32 end
+            if v = json.get_str(ip_raw, "gatewayIp") then spec.net_gateway_ip = v end
+            if v = json.get_str(ip_raw, "dnsIp") then spec.net_dns_ip = v end
+            if v = json.get_bool(ip_raw, "embeddedDhcp") then spec.net_embedded_dhcp = v end
+            if v = json.get_bool(ip_raw, "antiSpoofing") then spec.net_anti_spoof = v end
+          when None then nil
+        end
+        match json.get_raw(net_raw, "firewall")
+          when Some(fw_raw)
+            if v = json.get_bool(fw_raw, "enabled") then spec.net_fw_enabled = v end
+            if v = json.get_str(fw_raw, "defaultPolicy")
+              spec.net_fw_default_deny = (v == "deny" || v == "DROP" || v == "DefaultDeny")
+            end
+            if v = json.get_bool(fw_raw, "blockQuic443") then spec.net_fw_block_quic = v end
+          when None then nil
+        end
+        match json.get_raw(net_raw, "quota")
+          when Some(q_raw)
+            if v = json.get_i64(q_raw, "txLimitBytes") then spec.net_quota_tx_bytes = v.to_u64 end
+            if v = json.get_i64(q_raw, "rxLimitBytes") then spec.net_quota_rx_bytes = v.to_u64 end
+            if v = json.get_i64(q_raw, "totalLimitBytes") then spec.net_quota_total_bytes = v.to_u64 end
+          when None then nil
+        end
+        match json.get_raw(net_raw, "rateLimits")
+          when Some(rl_raw)
+            if v = json.get_i64(rl_raw, "txBytesPerSec") then spec.net_rate_tx_bps = v.to_u64 end
+            if v = json.get_i64(rl_raw, "rxBytesPerSec") then spec.net_rate_rx_bps = v.to_u64 end
+            if v = json.get_i64(rl_raw, "maxTxPps") then spec.net_rate_max_pps = v.to_u64 end
+            if v = json.get_i64(rl_raw, "maxSynPps") then spec.net_rate_max_syn_pps = v.to_u64 end
+            if v = json.get_i64(rl_raw, "maxBumPps") then spec.net_rate_max_bum_pps = v.to_u64 end
+          when None then nil
         end
       when None then nil
     end

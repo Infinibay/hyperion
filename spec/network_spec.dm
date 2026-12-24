@@ -894,3 +894,255 @@ describe "WAVE-A LIVE: Real Linux AF_UNIX socketpair Packet Pumps (NET-01, NET-0
     expect(read_u32_be(dns_rep, dns_rep.size - 4_u64)).to_eq(0xC633_640A_u32)
   end
 end
+
+# ============================================================================
+# Phase 1 Hardened NetPipeline Security, Anti-Spoofing, Conntrack, IPv6 & Quotas
+# ============================================================================
+
+def build_ipv6_tcp_frame(
+  src_mac: Array[UInt8],
+  dst_hi: UInt64,
+  dst_lo: UInt64,
+  dst_port: UInt16,
+  next_hdr: UInt8 = 6_u8
+) -> Array[UInt8]
+  mut f = Array[UInt8].new
+  # dst MAC (6) + src MAC (6) + EtherType IPv6 (0x86DD)
+  i = 0_u64
+  while i < 6_u64
+    f.push!(0x02_u8)
+    i += 1_u64
+  end
+  j = 0_u64
+  while j < 6_u64
+    f.push!(src_mac[j])
+    j += 1_u64
+  end
+  push_u16_be!(mut f, 0x86DD_u16)
+  # IPv6 header (40B): version(4)|tc|flow, payload_len(20), next_hdr, hop_limit
+  f.push!(0x60_u8)
+  f.push!(0_u8)
+  f.push!(0_u8)
+  f.push!(0_u8)
+  push_u16_be!(mut f, 20_u16)
+  f.push!(next_hdr)
+  f.push!(64_u8)
+  # src IPv6 (16B): 2001:db8::1
+  push_u32_be!(mut f, 0x2001_0DB8_u32)
+  push_u32_be!(mut f, 0_u32)
+  push_u32_be!(mut f, 0_u32)
+  push_u32_be!(mut f, 1_u32)
+  # dst IPv6 (16B)
+  push_u32_be!(mut f, ((dst_hi >> 32_u64) & 0xFFFF_FFFF_u64).to_u32)
+  push_u32_be!(mut f, (dst_hi & 0xFFFF_FFFF_u64).to_u32)
+  push_u32_be!(mut f, ((dst_lo >> 32_u64) & 0xFFFF_FFFF_u64).to_u32)
+  push_u32_be!(mut f, (dst_lo & 0xFFFF_FFFF_u64).to_u32)
+  # TCP header (20B)
+  push_u16_be!(mut f, 50000_u16)
+  push_u16_be!(mut f, dst_port)
+  push_u32_be!(mut f, 1_u32)
+  push_u32_be!(mut f, 0_u32)
+  f.push!(0x50_u8)
+  f.push!(0x02_u8) # SYN
+  push_u16_be!(mut f, 65535_u16)
+  push_u16_be!(mut f, 0_u16)
+  push_u16_be!(mut f, 0_u16)
+  f
+end
+
+describe "Hardened NetPipeline: Anti-Spoofing, IPv6, Conntrack, Anti-DoS, DNS/QUIC & Quotas" do
+  it "enforces L2/L3 anti-spoofing (MAC, IP, ARP, rogue DHCP) and blocks non-allowlisted EtherTypes & QinQ" do
+    vm_mac = [0x52_u8, 0x54_u8, 0x00_u8, 0x11_u8, 0x22_u8, 0x33_u8]
+    bad_mac = [0x52_u8, 0x54_u8, 0x00_u8, 0xDE_u8, 0xAD_u8, 0x99_u8]
+    vm_ip = fw.ipv4_pack(10_u8, 10_u8, 100_u8, 15_u8)
+    other_ip = fw.ipv4_pack(10_u8, 10_u8, 100_u8, 99_u8)
+    pub_ip = fw.ipv4_pack(93_u8, 184_u8, 216_u8, 34_u8)
+
+    mut engine = fw.L7FirewallEngine.create(default_policy: fw.DefaultPolicy::DefaultAllow, block_rfc1918: false)
+    engine.set_anti_spoof!(fw.AntiSpoofConfig.strict(vm_mac, vm_ip))
+
+    # 1. Spoofed source MAC -> denied
+    mut f_mac = build_eth_ipv4_tcp_frame(vm_ip, pub_ip, 50000_u16, 443_u16, Array[UInt8].new)
+    i = 0_u64
+    while i < 6_u64
+      f_mac[6_u64 + i] = bad_mac[i]
+      i += 1_u64
+    end
+    match engine.evaluate_ethernet_frame!(f_mac, 100_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:mac_spoof")
+      when _ then assert(false)
+    end
+
+    # 2. Spoofed source IP -> denied
+    mut f_ip = build_eth_ipv4_tcp_frame(other_ip, pub_ip, 50000_u16, 443_u16, Array[UInt8].new)
+    i = 0_u64
+    while i < 6_u64
+      f_ip[6_u64 + i] = vm_mac[i]
+      i += 1_u64
+    end
+    match engine.evaluate_ethernet_frame!(f_ip, 200_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:ip_spoof")
+      when _ then assert(false)
+    end
+
+    # 3. Spoofed ARP sender IP -> denied; valid ARP -> allowed
+    bad_arp = build_arp_request(vm_mac, other_ip, fw.ipv4_pack(10_u8, 10_u8, 100_u8, 1_u8))
+    match engine.evaluate_ethernet_frame!(bad_arp, 300_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:arp_spoof")
+      when _ then assert(false)
+    end
+    good_arp = build_arp_request(vm_mac, vm_ip, fw.ipv4_pack(10_u8, 10_u8, 100_u8, 1_u8))
+    match engine.evaluate_ethernet_frame!(good_arp, 400_u64)
+      when fw.FirewallDecision::Allow(rid) then expect(rid).to_eq("l2:arp_valid")
+      when _ then assert(false)
+    end
+
+    # 4. Rogue DHCP Offer from guest -> denied; legitimate DHCP Discover -> allowed
+    rogue_dhcp = build_dhcp_frame(vm_mac, 0x1234_u32, slirp.DHCP_MSG_OFFER)
+    match engine.evaluate_ethernet_frame!(rogue_dhcp, 500_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:rogue_dhcp")
+      when _ then assert(false)
+    end
+    good_dhcp = build_dhcp_frame(vm_mac, 0x1234_u32, slirp.DHCP_MSG_DISCOVER)
+    match engine.evaluate_ethernet_frame!(good_dhcp, 600_u64)
+      when fw.FirewallDecision::Allow(_) then nil
+      when _ then assert(false)
+    end
+
+    # 5. Unknown EtherType (0x88CC LLDP) & QinQ (0x88A8) -> denied
+    mut f_lldp = build_eth_ipv4_tcp_frame(vm_ip, pub_ip, 50000_u16, 443_u16, Array[UInt8].new)
+    i = 0_u64
+    while i < 6_u64
+      f_lldp[6_u64 + i] = vm_mac[i]
+      i += 1_u64
+    end
+    f_lldp[12_u64] = 0x88_u8
+    f_lldp[13_u64] = 0xCC_u8
+    match engine.evaluate_ethernet_frame!(f_lldp, 700_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:ethertype_denied")
+      when _ then assert(false)
+    end
+    f_lldp[12_u64] = 0x88_u8
+    f_lldp[13_u64] = 0xA8_u8
+    match engine.evaluate_ethernet_frame!(f_lldp, 800_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:vlan_qinq_blocked")
+      when _ then assert(false)
+    end
+
+    # 6. IPv4 fragment (MF=1) -> denied
+    mut f_frag = build_eth_ipv4_tcp_frame(vm_ip, pub_ip, 50000_u16, 443_u16, Array[UInt8].new)
+    i = 0_u64
+    while i < 6_u64
+      f_frag[6_u64 + i] = vm_mac[i]
+      i += 1_u64
+    end
+    f_frag[20_u64] = 0x20_u8 # MF bit set
+    match engine.evaluate_ethernet_frame!(f_frag, 900_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:ipv4_fragment_blocked")
+      when _ then assert(false)
+    end
+  end
+
+  it "filters IPv6 private/metadata/v4-mapped/fragment bypasses and evaluates IPv6 CIDR rules" do
+    vm_mac = [0x52_u8, 0x54_u8, 0x00_u8, 0xAA_u8, 0xBB_u8, 0xCC_u8]
+    mut engine = fw.L7FirewallEngine.create(default_policy: fw.DefaultPolicy::DefaultDeny)
+    engine.add_ipv6_rule!(fw.Ipv6FirewallRule.allow_cidr("allow-v6-pub", 0x2606_4700_0000_0000_u64, 0_u64, 32_u32, fw.PROTO_TCP, 443_u16, 443_u16))
+
+    # IPv6 loopback ::1 -> blocked
+    match engine.evaluate_ethernet_frame!(build_ipv6_tcp_frame(vm_mac, 0_u64, 1_u64, 443_u16), 100_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:block_ipv6_loopback")
+      when _ then assert(false)
+    end
+    # IPv6 metadata fd00:ec2::254 -> blocked
+    match engine.evaluate_ethernet_frame!(build_ipv6_tcp_frame(vm_mac, 0xFD00_0EC2_0000_0000_u64, 0x254_u64, 80_u16), 200_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:block_ipv6_metadata")
+      when _ then assert(false)
+    end
+    # IPv4-mapped ::ffff:169.254.169.254 -> blocked
+    match engine.evaluate_ethernet_frame!(build_ipv6_tcp_frame(vm_mac, 0_u64, 0x0000_FFFF_A9FE_A9FE_u64, 80_u16), 300_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:block_ipv6_v4mapped")
+      when _ then assert(false)
+    end
+    # IPv6 fragment extension header (next_hdr = 44) -> blocked
+    match engine.evaluate_ethernet_frame!(build_ipv6_tcp_frame(vm_mac, 0x2606_4700_0000_0000_u64, 1_u64, 443_u16, 44_u8), 400_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:ipv6_fragment_blocked")
+      when _ then assert(false)
+    end
+    # Allowed public IPv6 CIDR 2606:4700::/32 port 443 -> allowed
+    match engine.evaluate_ethernet_frame!(build_ipv6_tcp_frame(vm_mac, 0x2606_4700_0000_0000_u64, 0x1111_u64, 443_u16), 500_u64)
+      when fw.FirewallDecision::Allow(rid) then expect(rid).to_eq("allow-v6-pub")
+      when _ then assert(false)
+    end
+  end
+
+  it "tracks stateful Conntrack flows, blocks unsolicited RX, enforces QUIC/DNS, Quotas, RateLimits & JSON escaping" do
+    vm_ip = fw.ipv4_pack(198_u8, 51_u8, 100_u8, 10_u8)
+    pub_ip = fw.ipv4_pack(93_u8, 184_u8, 216_u8, 34_u8)
+    mut engine = fw.L7FirewallEngine.create(default_policy: fw.DefaultPolicy::DefaultDeny, max_audit_entries: 4_u64)
+    engine.set_strict_l7_guards!(true, true, true)
+    engine.add_rule!(fw.FirewallRule.allow_cidr("allow-pub-443", pub_ip, 32_u32, fw.PROTO_TCP, 443_u16, 443_u16))
+    engine.add_rule!(fw.FirewallRule.allow_domain("allow-dns", "api.example.com", 53_u16))
+
+    # 1. Outbound TCP allowed -> tracked in Conntrack -> inbound reply allowed; unsolicited RX denied
+    tx_f = build_eth_ipv4_tcp_frame(vm_ip, pub_ip, 51000_u16, 443_u16, Array[UInt8].new)
+    match engine.evaluate_ethernet_frame!(tx_f, 1_000_000_u64)
+      when fw.FirewallDecision::Allow(rid) then expect(rid).to_eq("allow-pub-443")
+      when _ then assert(false)
+    end
+    rx_reply = build_eth_ipv4_tcp_frame(pub_ip, vm_ip, 443_u16, 51000_u16, Array[UInt8].new)
+    match engine.evaluate_rx_frame!(rx_reply, 2_000_000_u64)
+      when fw.FirewallDecision::Allow(rid) then expect(rid).to_eq("conntrack:established")
+      when _ then assert(false)
+    end
+    rx_unsolicited = build_eth_ipv4_tcp_frame(pub_ip, vm_ip, 9999_u16, 22_u16, Array[UInt8].new)
+    match engine.evaluate_rx_frame!(rx_unsolicited, 3_000_000_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("rx:default_deny")
+      when _ then assert(false)
+    end
+
+    # 2. QUIC UDP/443 blocked when strict L7 enabled
+    quic_pkt = fw.PacketInspection.new(
+      src_ip: vm_ip, dst_ip: pub_ip, src_port: 52000_u16, dst_port: 443_u16,
+      proto: fw.PROTO_UDP, payload: [0xC0_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0_u8, 0_u8], total_bytes: 1200_u64
+    )
+    match engine.evaluate_packet!(quic_pkt, 4_000_000_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("builtin:block_quic")
+      when _ then assert(false)
+    end
+
+    # 3. Cumulative Transfer Quotas (TX + RX + reset)
+    engine.set_quota!(fw.NetworkQuotaGuard.configure(tx_limit_bytes: 120_u64, rx_limit_bytes: 120_u64, total_limit_bytes: 200_u64))
+    match engine.evaluate_ethernet_frame!(tx_f, 5_000_000_u64) # 54 bytes used
+      when fw.FirewallDecision::Allow(_) then nil
+      when _ then assert(false)
+    end
+    match engine.evaluate_ethernet_frame!(tx_f, 6_000_000_u64) # 108 bytes used
+      when fw.FirewallDecision::Allow(_) then nil
+      when _ then assert(false)
+    end
+    match engine.evaluate_ethernet_frame!(tx_f, 7_000_000_u64) # 162 > 120 -> quota drop!
+      when fw.FirewallDecision::Deny(rid, reason)
+        expect(rid).to_eq("builtin:quota")
+        expect(reason).to_eq("quota_tx_exceeded")
+      when _ then assert(false)
+    end
+    engine.reset_quota_usage!
+    match engine.evaluate_ethernet_frame!(tx_f, 8_000_000_u64)
+      when fw.FirewallDecision::Allow(_) then nil
+      when _ then assert(false)
+    end
+
+    # 4. O(1) Ring-Buffer Audit Log cap + JSON escaping
+    expect(engine.audit_count).to_eq(4_u64)
+    expect(fw.json_escape("a\"b\\c\nd")).to_eq("a\\\"b\\\\c\\nd")
+    tail = engine.audit_tail_json(2_u64)
+    expect(tail.size).to_eq(2_u64)
+
+    # 5. Atomic hot-reload via replace_rules!
+    engine.replace_rules!(Array[fw.FirewallRule].new, fw.DefaultPolicy::DefaultDeny)
+    match engine.evaluate_ethernet_frame!(tx_f, 9_000_000_u64)
+      when fw.FirewallDecision::Deny(rid, _) then expect(rid).to_eq("default:deny")
+      when _ then assert(false)
+    end
+  end
+end

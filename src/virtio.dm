@@ -20,6 +20,7 @@ import std.sync.atomic as atomic
 import kvm_abi
 import fb_shm
 import qcow2
+import net_pipeline
 
 # ============================================================================
 # VirtIO 1.2 Specification Constants (PCI Vendor/Device, Status, Features)
@@ -89,15 +90,33 @@ pub const VIRTIO_BLK_S_IOERR: UInt8 = 1_u8
 pub const VIRTIO_BLK_S_UNSUPP: UInt8 = 2_u8
 
 # VirtIO Net Feature & Status Constants (Section 5.1)
+pub const VIRTIO_NET_F_CSUM: UInt64 = 1_u64
+pub const VIRTIO_NET_F_GUEST_CSUM: UInt64 = 2_u64
 pub const VIRTIO_NET_F_MAC: UInt64 = 32_u64
+pub const VIRTIO_NET_F_GUEST_TSO4: UInt64 = 128_u64
+pub const VIRTIO_NET_F_GUEST_TSO6: UInt64 = 256_u64
+pub const VIRTIO_NET_F_GUEST_ECN: UInt64 = 512_u64
+pub const VIRTIO_NET_F_GUEST_UFO: UInt64 = 1024_u64
+pub const VIRTIO_NET_F_HOST_TSO4: UInt64 = 2048_u64
+pub const VIRTIO_NET_F_HOST_TSO6: UInt64 = 4096_u64
+pub const VIRTIO_NET_F_HOST_ECN: UInt64 = 8192_u64
+pub const VIRTIO_NET_F_HOST_UFO: UInt64 = 16384_u64
 pub const VIRTIO_NET_F_MRG_RXBUF: UInt64 = 32768_u64
 pub const VIRTIO_NET_F_STATUS: UInt64 = 65536_u64
 pub const VIRTIO_NET_F_CTRL_VQ: UInt64 = 131072_u64
+pub const VIRTIO_NET_F_CTRL_VLAN: UInt64 = 524288_u64
 pub const VIRTIO_NET_F_MQ: UInt64 = 4194304_u64
 pub const VIRTIO_NET_S_LINK_UP: UInt16 = 1_u16
 pub const VIRTIO_NET_HDR_SIZE: UInt64 = 12_u64
 pub const VIRTIO_NET_OK: UInt8 = 0_u8
 pub const VIRTIO_NET_ERR: UInt8 = 1_u8
+pub const VIRTIO_NET_CTRL_MAC: UInt8 = 1_u8
+pub const VIRTIO_NET_CTRL_MAC_ADDR_SET: UInt8 = 1_u8
+pub const VIRTIO_NET_CTRL_VLAN: UInt8 = 2_u8
+pub const VIRTIO_NET_CTRL_VLAN_ADD: UInt8 = 0_u8
+pub const VIRTIO_NET_CTRL_VLAN_DEL: UInt8 = 1_u8
+pub const VIRTIO_NET_CTRL_MQ: UInt8 = 4_u8
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: UInt8 = 0_u8
 
 # VirtIO Channel / Multiport Serial Constants (Section 5.3)
 pub const VIRTIO_CONSOLE_F_SIZE: UInt64 = 1_u64
@@ -1387,8 +1406,12 @@ pub struct VirtioNet
   mac: Array[UInt8]
   ifname: String
   queue_pairs: UInt16
+  active_queue_pairs: UInt16
   link_up: Bool
   vnet_hdr: Bool
+  pipeline: net_pipeline.VmNetPipeline
+  rx_scratch: Array[UInt8]
+  vlan_filter: Array[UInt16]
   rx_packets: UInt64
   tx_packets: UInt64
   rx_bytes: UInt64
@@ -1429,12 +1452,19 @@ end
 impl VirtioNet
   pub def create_disconnected(mac: Array[UInt8], queue_pairs: UInt16 = 1_u16, vnet_hdr: Bool = true) -> VirtioNet
     qp = if queue_pairs == 0_u16 then 1_u16 else queue_pairs end
-    feats = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MRG_RXBUF
+    mut feats = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MRG_RXBUF
+    if vnet_hdr
+      feats = feats | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM |
+        VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6 | VIRTIO_NET_F_HOST_ECN | VIRTIO_NET_F_HOST_UFO |
+        VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_GUEST_TSO6 | VIRTIO_NET_F_GUEST_ECN | VIRTIO_NET_F_GUEST_UFO
+    end
     if qp > 1_u16
       # VirtIO 1.2 Section 5.1.3.1: VIRTIO_NET_F_MQ requires VIRTIO_NET_F_CTRL_VQ (bit 17).
-      feats = feats | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ
+      feats = feats | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_CTRL_VLAN | VIRTIO_NET_F_MQ
     end
     nqueues = (qp * 2_u16) + (if qp > 1_u16 then 1_u16 else 0_u16 end)
+    rx_buf = Array[UInt8].new
+    rx_buf.resize!(65562_u64)
     VirtioNet.new(
       transport: VirtioTransport.create(VIRTIO_DEV_NET, feats, nqueues, 256_u16),
       tap: sys.OwnedFd.invalid,
@@ -1442,8 +1472,12 @@ impl VirtioNet
       mac: normalize_mac(mac),
       ifname: "".to_string,
       queue_pairs: qp,
+      active_queue_pairs: qp,
       link_up: true,
       vnet_hdr: vnet_hdr,
+      pipeline: net_pipeline.VmNetPipeline.passthrough,
+      rx_scratch: take rx_buf,
+      vlan_filter: Array[UInt16].new,
       rx_packets: 0_u64,
       tx_packets: 0_u64,
       rx_bytes: 0_u64,
@@ -1452,19 +1486,19 @@ impl VirtioNet
   end
 
   pub def open_tap(ifname: StrView, mac: Array[UInt8], queue_pairs: UInt16 = 1_u16, vnet_hdr: Bool = true) -> Result[VirtioNet, String]
-    # Open raw Ethernet TAP (IFF_TAP | IFF_NO_PI, no kernel IFF_VNET_HDR).
-    # Linux tun.c defaults IFF_VNET_HDR to legacy 10 bytes unless TUNSETVNETHDRSZ(12) is called,
-    # which shifts VirtIO 1.2 12-byte virtio_net_hdr_v1 frames by 2 bytes on TX & RX.
-    # Handling the exact 12-byte virtio_net_hdr_v1 in userspace guarantees spec-exact framing.
-    _ = vnet_hdr
-    fd = kvm_abi.tap_open(ifname, false)
+    # Opens Linux TAP with exact 12-byte TUNSETVNETHDRSZ(12) + CSUM/TSO/GSO offloads when vnet_hdr=true.
+    fd = kvm_abi.tap_open(ifname, vnet_hdr)
     if fd < 0_i32
       return Err("VirtioNet: tap_open('#{ifname}') failed (err=#{fd})")
     end
-    net = VirtioNet.create_disconnected(mac, queue_pairs: queue_pairs, vnet_hdr: false)
+    net = VirtioNet.create_disconnected(mac, queue_pairs: queue_pairs, vnet_hdr: vnet_hdr)
     net.tap = sys.OwnedFd.from_raw(fd)
     net.ifname = ifname.to_string
     Ok(net)
+  end
+
+  pub def attach_pipeline!(p: net_pipeline.VmNetPipeline)
+    @pipeline = take p
   end
 
   pub def tap_fd -> Int32 = @tap.raw_fd
@@ -1484,6 +1518,57 @@ impl VirtioNet
       return Err("VirtioNet: VHOST_SET_OWNER failed (err=#{rc})")
     end
     @vhost_fd = fd
+    Ok(Unit)
+  end
+
+  # Wires guest RX (0) and TX (1) vrings + TAP fd into kernel `/dev/vhost-net` for kernel-bypass fast-path.
+  pub def activate_vhost_net!(
+    regions: Array[kvm_abi.VhostMemoryRegion],
+    rx_desc_hva: UInt64,
+    rx_used_hva: UInt64,
+    rx_avail_hva: UInt64,
+    tx_desc_hva: UInt64,
+    tx_used_hva: UInt64,
+    tx_avail_hva: UInt64,
+    rx_kick_fd: Int32,
+    rx_call_fd: Int32,
+    tx_kick_fd: Int32,
+    tx_call_fd: Int32,
+    qsize: UInt32 = 256_u32
+  ) -> Result[Unit, String]
+    return Err("VirtioNet: vhost-net not attached") if @vhost_fd < 0_i32
+    return Err("VirtioNet: TAP not connected") if !@tap.valid?
+    rc_mem = kvm_abi.vhost_set_mem_table(@vhost_fd, regions)
+    return Err("VirtioNet: VHOST_SET_MEM_TABLE failed (rc=#{rc_mem})") if rc_mem < 0_i32
+
+    mut vfeats = 0_u64
+    _ = kvm_abi.vhost_get_features(@vhost_fd, mut vfeats)
+    _ = kvm_abi.vhost_set_features(@vhost_fd, @transport.driver_features & vfeats)
+
+    # Configure RX vring (0)
+    if kvm_abi.vhost_set_vring_num(@vhost_fd, 0_u32, qsize) < 0_i32 ||
+        kvm_abi.vhost_set_vring_base(@vhost_fd, 0_u32, 0_u32) < 0_i32 ||
+        kvm_abi.vhost_set_vring_addr(@vhost_fd, 0_u32, 0_u32, rx_desc_hva, rx_used_hva, rx_avail_hva, 0_u64) < 0_i32
+      return Err("VirtioNet: vhost-net RX vring setup failed")
+    end
+    if rx_kick_fd >= 0_i32 then _ = kvm_abi.vhost_set_vring_kick(@vhost_fd, 0_u32, rx_kick_fd) end
+    if rx_call_fd >= 0_i32 then _ = kvm_abi.vhost_set_vring_call(@vhost_fd, 0_u32, rx_call_fd) end
+
+    # Configure TX vring (1)
+    if kvm_abi.vhost_set_vring_num(@vhost_fd, 1_u32, qsize) < 0_i32 ||
+        kvm_abi.vhost_set_vring_base(@vhost_fd, 1_u32, 0_u32) < 0_i32 ||
+        kvm_abi.vhost_set_vring_addr(@vhost_fd, 1_u32, 0_u32, tx_desc_hva, tx_used_hva, tx_avail_hva, 0_u64) < 0_i32
+      return Err("VirtioNet: vhost-net TX vring setup failed")
+    end
+    if tx_kick_fd >= 0_i32 then _ = kvm_abi.vhost_set_vring_kick(@vhost_fd, 1_u32, tx_kick_fd) end
+    if tx_call_fd >= 0_i32 then _ = kvm_abi.vhost_set_vring_call(@vhost_fd, 1_u32, tx_call_fd) end
+
+    # Bind TAP fd as backend for both RX (0) and TX (1)
+    rc_b0 = kvm_abi.vhost_net_set_backend(@vhost_fd, 0_u32, @tap.raw_fd)
+    rc_b1 = kvm_abi.vhost_net_set_backend(@vhost_fd, 1_u32, @tap.raw_fd)
+    if rc_b0 < 0_i32 || rc_b1 < 0_i32
+      return Err("VirtioNet: VHOST_NET_SET_BACKEND failed (rx=#{rc_b0}, tx=#{rc_b1})")
+    end
     Ok(Unit)
   end
 
@@ -1572,27 +1657,48 @@ impl VirtioNet
     true
   end
 
-  # Drains guest TX virtqueue (`pair_idx * 2 + 1`) and writes raw Ethernet frames to TAP fd if attached.
+  # Drains guest TX virtqueue (`pair_idx * 2 + 1`), evaluates VmNetPipeline (Anti-Spoofing, Embedded DHCP,
+  # Quotas, Anti-DoS, Conntrack + L7 Firewall), and writes allowed frames to TAP fd if attached.
   pub def process_tx!(mem: VirtioMemSpan, pair_idx: UInt16 = 0_u16) -> UInt32
     tx_q = (pair_idx.to_u64 * 2_u64) + 1_u64
+    rx_q = pair_idx.to_u64 * 2_u64
     return 0_u32 if tx_q >= @transport.queues.size
     sent = 0_u32
 
     while true
       chain = @transport.queues[tx_q].pop_avail!(mem) or break
       pkt = chain.read_all(mem)
-      if pkt.size > 0_u64
-        if @tap.valid?
+      if pkt.size > VIRTIO_NET_HDR_SIZE
+        mut should_forward = true
+        if @pipeline.enabled
+          eth_len = pkt.size - VIRTIO_NET_HDR_SIZE
+          mut eth_frame = Array[UInt8].new
+          eth_frame.resize!(eth_len)
+          kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, pkt.as_ptr, VIRTIO_NET_HDR_SIZE, eth_len)
+          now_ns = kvm_abi.clock_monotonic_ns
+          match @pipeline.process_tx_frame!(eth_frame, now_ns)
+            when net_pipeline.TxPipelineAction::Forward
+              should_forward = true
+            when net_pipeline.TxPipelineAction::Drop(_)
+              should_forward = false
+            when net_pipeline.TxPipelineAction::InjectReply(reply_eth)
+              should_forward = false
+              _ = deliver_rx_raw!(mem, rx_q, reply_eth.as_ptr, reply_eth.size)
+          end
+        end
+        if should_forward && @tap.valid?
           if @vnet_hdr
             _ = @tap.write_raw!(pkt.as_ptr, pkt.size.to_int)
-          elsif pkt.size > VIRTIO_NET_HDR_SIZE
+          else
             # Strip exact 12-byte virtio_net_hdr_v1 (gathered across scatter-gather descriptors)
             payload_ptr = kvm_abi.ptr_offset(pkt.as_ptr, VIRTIO_NET_HDR_SIZE)
             _ = @tap.write_raw!(payload_ptr, (pkt.size - VIRTIO_NET_HDR_SIZE).to_int)
           end
         end
-        @tx_packets += 1_u64
-        @tx_bytes += pkt.size
+        if should_forward
+          @tx_packets += 1_u64
+          @tx_bytes += pkt.size
+        end
       end
       _ = @transport.queues[tx_q].push_used!(mem, chain.head_idx, 0_u32)
       sent += 1_u32
@@ -1615,7 +1721,8 @@ impl VirtioNet
     ok
   end
 
-  # Non-blocking poll of TAP fd; transfers any ready host frames into guest RX virtqueue.
+  # Non-blocking poll of TAP fd using pre-allocated @rx_scratch buffer (zero heap alloc per poll).
+  # Evaluates inbound VmNetPipeline (Conntrack + RX Quota/BW) before delivering into guest RX virtqueue.
   pub def poll_rx_count!(mem: VirtioMemSpan, pair_idx: UInt16 = 0_u16) -> UInt32
     rx_q = pair_idx.to_u64 * 2_u64
     return 0_u32 if !@tap.valid? || rx_q >= @transport.queues.size
@@ -1624,28 +1731,46 @@ impl VirtioNet
     return 0_u32 if (ev0 & POLLIN) == 0_i32
 
     received = 0_u32
-    buf = Array[UInt8].new
-    buf.resize!(65562_u64)
 
     while @transport.queues[rx_q].has_avail?(mem)
       if received > 0_u32
         ev = @tap.poll(POLLIN, 0_i32) or break
         break if (ev & POLLIN) == 0_i32
       end
-      n = @tap.read_raw!(buf.as_mut_ptr, buf.size.to_int) or break
+      n = @tap.read_raw!(@rx_scratch.as_mut_ptr, @rx_scratch.size.to_int) or break
       break if n <= 0
+
       if @vnet_hdr
+        n_u64 = n.to_u64
+        if @pipeline.enabled && n_u64 > VIRTIO_NET_HDR_SIZE
+          eth_len = n_u64 - VIRTIO_NET_HDR_SIZE
+          mut eth_frame = Array[UInt8].new
+          eth_frame.resize!(eth_len)
+          kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, VIRTIO_NET_HDR_SIZE, eth_len)
+          if !@pipeline.process_rx_frame!(eth_frame, kvm_abi.clock_monotonic_ns)
+            next
+          end
+        end
         chain = @transport.queues[rx_q].pop_avail!(mem) or break
         pkt = Array[UInt8].new
-        pkt.resize!(n.to_u64)
-        kvm_abi.mem_copy(pkt.as_mut_ptr, 0_u64, buf.as_ptr, 0_u64, n.to_u64)
+        pkt.resize!(n_u64)
+        kvm_abi.mem_copy(pkt.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, 0_u64, n_u64)
         written = chain.write_all(mem, pkt)
         _ = @transport.queues[rx_q].push_used!(mem, chain.head_idx, written)
         @rx_packets += 1_u64
         @rx_bytes += written.to_u64
         received += 1_u32
       else
-        if !deliver_rx_raw!(mem, rx_q, buf.as_ptr, n.to_u64)
+        n_u64 = n.to_u64
+        if @pipeline.enabled
+          mut eth_frame = Array[UInt8].new
+          eth_frame.resize!(n_u64)
+          kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, 0_u64, n_u64)
+          if !@pipeline.process_rx_frame!(eth_frame, kvm_abi.clock_monotonic_ns)
+            next
+          end
+        end
+        if !deliver_rx_raw!(mem, rx_q, @rx_scratch.as_ptr, n_u64)
           break
         end
         received += 1_u32
@@ -1687,15 +1812,64 @@ impl VirtioNet
     end
   end
 
-  # Acknowledges multiqueue control virtqueue (`2 * queue_pairs`) commands with VIRTIO_NET_OK (0).
+  # Processes VirtIO-Net control virtqueue (`2 * queue_pairs`) commands:
+  # enforces MAC anti-spoofing (denies VIRTIO_NET_CTRL_MAC_ADDR_SET if anti-spoofing is active),
+  # applies MQ active queue-pair count, and tracks 802.1Q VLAN filters.
   pub def process_ctrl!(mem: VirtioMemSpan) -> UInt32
     ctrl_q = @queue_pairs.to_u64 * 2_u64
     return 0_u32 if ctrl_q >= @transport.queues.size
     handled = 0_u32
     while true
       chain = @transport.queues[ctrl_q].pop_avail!(mem) or break
+      req = chain.read_all(mem)
+      mut status = VIRTIO_NET_OK
+      if req.size >= 2_u64
+        cls = req[0_u64]
+        cmd = req[1_u64]
+        if cls == VIRTIO_NET_CTRL_MAC && cmd == VIRTIO_NET_CTRL_MAC_ADDR_SET
+          if @pipeline.enabled && @pipeline.firewall.anti_spoof.enabled && @pipeline.firewall.anti_spoof.enforce_mac
+            status = VIRTIO_NET_ERR
+          elsif req.size >= 8_u64
+            i = 0_u64
+            while i < 6_u64
+              @mac[i] = req[2_u64 + i]
+              i += 1_u64
+            end
+          else
+            status = VIRTIO_NET_ERR
+          end
+        elsif cls == VIRTIO_NET_CTRL_MQ && cmd == VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET
+          if req.size >= 4_u64
+            pairs = req[2_u64].to_u16 | (req[3_u64].to_u16 << 8_u16)
+            if pairs >= 1_u16 && pairs <= @queue_pairs
+              @active_queue_pairs = pairs
+            else
+              status = VIRTIO_NET_ERR
+            end
+          else
+            status = VIRTIO_NET_ERR
+          end
+        elsif cls == VIRTIO_NET_CTRL_VLAN && req.size >= 4_u64
+          vid = req[2_u64].to_u16 | (req[3_u64].to_u16 << 8_u16)
+          if cmd == VIRTIO_NET_CTRL_VLAN_ADD && vid <= 4095_u16
+            @vlan_filter.push!(vid)
+          elsif cmd == VIRTIO_NET_CTRL_VLAN_DEL
+            mut next_v = Array[UInt16].new
+            vi = 0_u64
+            while vi < @vlan_filter.size
+              if @vlan_filter[vi] != vid
+                next_v.push!(@vlan_filter[vi])
+              end
+              vi += 1_u64
+            end
+            @vlan_filter = next_v
+          else
+            status = VIRTIO_NET_ERR
+          end
+        end
+      end
       ack = Array[UInt8].new
-      ack.push!(VIRTIO_NET_OK)
+      ack.push!(status)
       written = chain.write_all(mem, ack)
       _ = @transport.queues[ctrl_q].push_used!(mem, chain.head_idx, written)
       handled += 1_u32

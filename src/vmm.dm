@@ -18,6 +18,8 @@ import acpi
 import devices
 import tpm
 import virtio
+import net_firewall
+import net_pipeline
 import boot
 import firmware
 import pflash
@@ -125,6 +127,24 @@ pub struct VmConfig
   mac_addr: Array[UInt8]
   net_queues: UInt16
   enable_vhost_net: Bool
+  net_model: String
+  net_assigned_ip: UInt32
+  net_prefix_len: UInt32
+  net_gateway_ip: UInt32
+  net_dns_ip: UInt32
+  net_embedded_dhcp: Bool
+  net_anti_spoof: Bool
+  net_fw_enabled: Bool
+  net_fw_default_deny: Bool
+  net_fw_block_quic: Bool
+  net_quota_tx_bytes: UInt64
+  net_quota_rx_bytes: UInt64
+  net_quota_total_bytes: UInt64
+  net_rate_tx_bps: UInt64
+  net_rate_rx_bps: UInt64
+  net_rate_max_pps: UInt64
+  net_rate_max_syn_pps: UInt64
+  net_rate_max_bum_pps: UInt64
   enable_balloon: Bool
   enable_rng: Bool
   enable_tablet: Bool
@@ -190,6 +210,24 @@ impl VmConfig
       mac_addr: default_mac_bytes,
       net_queues: 1_u16,
       enable_vhost_net: false,
+      net_model: "virtio-net".to_string,
+      net_assigned_ip: 0_u32,
+      net_prefix_len: 24_u32,
+      net_gateway_ip: 0_u32,
+      net_dns_ip: 0_u32,
+      net_embedded_dhcp: false,
+      net_anti_spoof: false,
+      net_fw_enabled: false,
+      net_fw_default_deny: false,
+      net_fw_block_quic: false,
+      net_quota_tx_bytes: 0_u64,
+      net_quota_rx_bytes: 0_u64,
+      net_quota_total_bytes: 0_u64,
+      net_rate_tx_bps: 0_u64,
+      net_rate_rx_bps: 0_u64,
+      net_rate_max_pps: 0_u64,
+      net_rate_max_syn_pps: 0_u64,
+      net_rate_max_bum_pps: 0_u64,
       enable_balloon: true,
       enable_rng: true,
       enable_tablet: true,
@@ -432,6 +470,24 @@ pub def clone_vm_config(
     mac_addr: take mac_copy,
     net_queues: cfg.net_queues,
     enable_vhost_net: cfg.enable_vhost_net,
+    net_model: cfg.net_model.to_string,
+    net_assigned_ip: cfg.net_assigned_ip,
+    net_prefix_len: cfg.net_prefix_len,
+    net_gateway_ip: cfg.net_gateway_ip,
+    net_dns_ip: cfg.net_dns_ip,
+    net_embedded_dhcp: cfg.net_embedded_dhcp,
+    net_anti_spoof: cfg.net_anti_spoof,
+    net_fw_enabled: cfg.net_fw_enabled,
+    net_fw_default_deny: cfg.net_fw_default_deny,
+    net_fw_block_quic: cfg.net_fw_block_quic,
+    net_quota_tx_bytes: cfg.net_quota_tx_bytes,
+    net_quota_rx_bytes: cfg.net_quota_rx_bytes,
+    net_quota_total_bytes: cfg.net_quota_total_bytes,
+    net_rate_tx_bps: cfg.net_rate_tx_bps,
+    net_rate_rx_bps: cfg.net_rate_rx_bps,
+    net_rate_max_pps: cfg.net_rate_max_pps,
+    net_rate_max_syn_pps: cfg.net_rate_max_syn_pps,
+    net_rate_max_bum_pps: cfg.net_rate_max_bum_pps,
     enable_balloon: cfg.enable_balloon,
     enable_rng: cfg.enable_rng,
     enable_tablet: cfg.enable_tablet,
@@ -846,17 +902,49 @@ impl VirtualMachine
       di += 1_u64
     end
 
-    # 6b. VirtIO Net device (TAP if configured, else disconnected loopback-ready)
+    # 6b. VirtIO Net device (TAP if configured, else disconnected loopback-ready) + VmNetPipeline
     net_devices = Array[virtio.VirtioNet].new
-    if !cfg.tap_ifname.empty?
+    mut net_dev = if !cfg.tap_ifname.empty?
       nd = try virtio.VirtioNet.open_tap(cfg.tap_ifname, cfg.mac_addr, cfg.net_queues, true)
-      if cfg.enable_vhost_net
+      if cfg.enable_vhost_net && !cfg.net_fw_enabled && !cfg.net_embedded_dhcp && !cfg.net_anti_spoof
         _ = nd.attach_vhost_net!
       end
-      net_devices.push!(take nd)
+      take nd
     else
-      net_devices.push!(virtio.VirtioNet.create_disconnected(cfg.mac_addr, cfg.net_queues, true))
+      virtio.VirtioNet.create_disconnected(cfg.mac_addr, cfg.net_queues, true)
     end
+    has_pipeline = cfg.net_fw_enabled || cfg.net_embedded_dhcp || cfg.net_anti_spoof ||
+      cfg.net_quota_tx_bytes > 0_u64 || cfg.net_quota_rx_bytes > 0_u64 || cfg.net_quota_total_bytes > 0_u64 ||
+      cfg.net_rate_tx_bps > 0_u64 || cfg.net_rate_rx_bps > 0_u64 || cfg.net_rate_max_pps > 0_u64 ||
+      cfg.net_rate_max_syn_pps > 0_u64 || cfg.net_rate_max_bum_pps > 0_u64
+    if has_pipeline
+      def_pol = if cfg.net_fw_default_deny then net_firewall.DefaultPolicy::DefaultDeny else net_firewall.DefaultPolicy::DefaultAllow end
+      mut pipe = net_pipeline.VmNetPipeline.create_for_vm(
+        net_dev.mac,
+        cfg.net_assigned_ip,
+        cfg.net_prefix_len,
+        cfg.net_gateway_ip,
+        cfg.net_dns_ip,
+        cfg.net_embedded_dhcp,
+        cfg.net_anti_spoof,
+        default_policy: def_pol
+      )
+      if cfg.net_fw_block_quic
+        pipe.firewall.set_strict_l7_guards!(true, false, true)
+      end
+      if cfg.net_quota_tx_bytes > 0_u64 || cfg.net_quota_rx_bytes > 0_u64 || cfg.net_quota_total_bytes > 0_u64
+        pipe.update_quota!(cfg.net_quota_tx_bytes, cfg.net_quota_rx_bytes, cfg.net_quota_total_bytes, false, false)
+      end
+      if cfg.net_rate_tx_bps > 0_u64 || cfg.net_rate_rx_bps > 0_u64 || cfg.net_rate_max_pps > 0_u64 ||
+          cfg.net_rate_max_syn_pps > 0_u64 || cfg.net_rate_max_bum_pps > 0_u64
+        pipe.update_rate_limits!(
+          cfg.net_rate_tx_bps, cfg.net_rate_rx_bps, cfg.net_rate_max_pps,
+          cfg.net_rate_max_syn_pps, cfg.net_rate_max_bum_pps, kvm_abi.clock_monotonic_ns
+        )
+      end
+      net_dev.attach_pipeline!(take pipe)
+    end
+    net_devices.push!(take net_dev)
     net_slot = pci_bus.alloc_dev_slot!
     net_bar0 = pci_bus.alloc_mmio32!(8192_u64)
     net_bar4 = pci_bus.alloc_mmio32!(16384_u64)

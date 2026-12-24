@@ -504,6 +504,42 @@ impl SlirpStack
     )
   end
 
+  # Creates a per-VM embedded DHCP responder bound to deterministic IPAM parameters.
+  pub def create_for_vm(guest_ip: UInt32, subnet_mask: UInt32, gateway_ip: UInt32, dns_ip: UInt32) -> SlirpStack
+    SlirpStack.new(
+      gateway_ip: gateway_ip,
+      dns_ip: dns_ip,
+      guest_ip: guest_ip,
+      subnet_mask: subnet_mask,
+      gw_mac: gateway_mac,
+      guest_mac: broadcast_mac,
+      dns_records: Array[DnsRecord].new,
+      nat: NatTable.create,
+      arp_replies: 0_u64,
+      icmp_replies: 0_u64,
+      dhcp_offers: 0_u64,
+      dhcp_acks: 0_u64,
+      dns_queries: 0_u64
+    )
+  end
+
+  # Intercepts ONLY guest DHCP DISCOVER/REQUEST frames and returns a valid RFC 2131 OFFER/ACK Ethernet frame.
+  # Returns nil for all non-DHCP traffic so normal frames flow to the bridge/firewall untouched.
+  pub def try_handle_dhcp!(frame: Array[UInt8]) -> Array[UInt8]?
+    return nil if !slirp_slice_valid?(0_u64, 14_u64, frame.size)
+    eth_type = be_u16(frame, 12_u64)
+    return nil if eth_type != ETH_TYPE_IPV4
+    ip = parse_ipv4_header(frame, 14_u64) or return nil
+    return nil if ip.proto != PROTO_UDP
+    l4_off = 14_u64 + ip.ihl
+    udp = parse_udp_header(frame, l4_off) or return nil
+    return nil if udp.dst_port != 67_u16
+    match handle_dhcp!(frame, l4_off + 8_u64)
+      when SlirpAction::ReplyFrame(reply) then Some(reply)
+      when _                              then nil
+    end
+  end
+
   pub def add_dns_record!(name: StrView, ipv4: UInt32)
     @dns_records.push!(DnsRecord.new(name: name.to_string, ipv4: ipv4))
   end

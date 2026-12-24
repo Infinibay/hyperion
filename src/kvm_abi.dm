@@ -48,6 +48,13 @@ pub const KVM_SET_MP_STATE: UInt64 = 0x4004AE99_u64
 
 # TAP, Vhost & VFIO kernel ioctls
 pub const TUNSETIFF: UInt64 = 0x400454CA_u64
+pub const TUNSETOFFLOAD: UInt64 = 0x400454D0_u64
+pub const TUNSETVNETHDRSZ: UInt64 = 0x400454D8_u64
+pub const TUN_F_CSUM: UInt64 = 0x01_u64
+pub const TUN_F_TSO4: UInt64 = 0x02_u64
+pub const TUN_F_TSO6: UInt64 = 0x04_u64
+pub const TUN_F_TSO_ECN: UInt64 = 0x08_u64
+pub const TUN_F_UFO: UInt64 = 0x10_u64
 pub const VHOST_GET_FEATURES: UInt64 = 0x8008AF00_u64
 pub const VHOST_SET_FEATURES: UInt64 = 0x4008AF00_u64
 pub const VHOST_SET_OWNER: UInt64 = 0xAF01_u64
@@ -87,6 +94,7 @@ pub const SEEK_END: Int32 = 2_i32
 pub const FALLOC_PUNCH_HOLE_KEEP_SIZE: Int32 = 3_i32
 
 pub const IFF_TAP: UInt16 = 0x0002_u16
+pub const IFF_MULTI_QUEUE: UInt16 = 0x0100_u16
 pub const IFF_NO_PI: UInt16 = 0x1000_u16
 pub const IFF_VNET_HDR: UInt16 = 0x4000_u16
 
@@ -1282,7 +1290,23 @@ pub def tap_open(ifname: StrView, vnet_hdr: Bool) -> Int32
     _ = close_fd(fd)
     return rc
   end
+  if vnet_hdr
+    # Configure exact 12-byte VirtIO 1.2 virtio_net_hdr_v1 size + CSUM/TSO4/TSO6/ECN/UFO offloads.
+    _ = tap_set_vnet_hdr_sz(fd, 12_i32)
+    _ = tap_set_offload(fd, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN | TUN_F_UFO)
+  end
   fd
+end
+
+pub def tap_set_vnet_hdr_sz(fd: Int32, hdr_sz: Int32) -> Int32
+  buf = Array[UInt8].new
+  buf.resize!(4_u64)
+  mem_write_u32(buf.as_mut_ptr, 0_u64, hdr_sz.to_u32)
+  kvm_ioctl_ptr(fd, TUNSETVNETHDRSZ, buf.as_mut_ptr)
+end
+
+pub def tap_set_offload(fd: Int32, flags: UInt64) -> Int32
+  kvm_ioctl_val(fd, TUNSETOFFLOAD, flags)
 end
 
 pub def vhost_set_owner(vhost_fd: Int32) -> Int32
