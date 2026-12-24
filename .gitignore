@@ -1,0 +1,47 @@
+# Compiled binaries & Demantoid / LLVM build artifacts
+/build/
+/target/
+*.o
+*.s
+*.ll
+*.bc
+*.out
+*.tmp
+a.out
+
+# Demantoid / Lean verification caches
+.dm/
+.lean/
+*.olean
+
+# VM disk images, installation media & UEFI NVRAM state
+/images/
+*.iso
+*.img
+*.raw
+*.qcow2
+*.vmdk
+*.vhdx
+*.fd
+*.nvram
+
+# Runtime control sockets, PID files, shared memory & logs
+/run/
+*.sock
+*.ctl
+*.pid
+*.shm
+*.log
+
+# Local secrets & environment overrides
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

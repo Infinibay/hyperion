@@ -1,0 +1,10 @@
+[package]
+name = "hyperion"
+version = "0.1.0"
+edition = "2026"
+description = "100% pure Demantoid Linux KVM virtualization library & VMM (zero QEMU, zero custom C)"
+authors = ["Hyperion Contributors"]
+license = "AGPL-3.0-or-later"
+
+[build]
+entry = "src/main.dm"
