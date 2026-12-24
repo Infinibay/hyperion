@@ -2045,8 +2045,14 @@ impl VirtualMachine
       end
     elsif reg.kind == DEV_KIND_ACPI_PM
       @acpi_pm.io_write!(port, size, val)
+      sync_acpi_sci_irq!
       if @acpi_pm.poweroff_requested
         @state = VmRunState::PowerOff
+        vi = 0_u64
+        while vi < @vcpus.size
+          @vcpus[vi].set_immediate_exit!(true)
+          vi += 1_u64
+        end
       end
     elsif reg.kind == DEV_KIND_BOOT_INFO
       @boot_info.io_write!(port, size, val)
@@ -3017,10 +3023,23 @@ impl VirtualMachine
     @state == VmRunState::Running
   end
 
+  def sync_acpi_sci_irq!
+    pending = @acpi_pm.sci_pending?
+    _ = @vm.set_irq_level!(9_u32, pending)
+    if pending
+      @stats.irqs_injected += 1_u64
+    end
+  end
+
   pub def request_powerdown!
     @acpi_pm.trigger_power_button!
-    _ = @vm.pulse_irq(9_u32)
-    @stats.irqs_injected += 1_u64
+    if @acpi_pm.sci_pending?
+      sync_acpi_sci_irq!
+    else
+      # Fallback if guest hasn't enabled PM1a_EN bit 8 yet: assert level-triggered SCI briefly
+      _ = @vm.pulse_irq(9_u32)
+      @stats.irqs_injected += 1_u64
+    end
   end
 
   pub def request_reset!
