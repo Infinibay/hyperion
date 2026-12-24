@@ -964,7 +964,7 @@ impl PciDeviceConfig
 
   # VirtIO-VGA Display Controller (1AF4:1050, SubSys 1AF4:1100, Class 0x030000):
   # - BAR0: 16 MiB 32-bit prefetchable linear VRAM (Bochs-VBE / UEFI GOP / BasicDisplay.sys)
-  # - BAR2: 4 KiB Bochs-VBE MMIO (0x400..0x60F) + MSI-X Table (0x800) / PBA (0xC00)
+  # - BAR2: 16 KiB page-isolated MMIO: Bochs-VBE (0x0000..0x0FFF), MSI-X Table (0x1000), PBA (0x2000)
   # - BAR4: 16 KiB 64-bit prefetchable VirtIO 1.0 Modern capabilities
   pub def virtio_vga(
     slot: UInt8,
@@ -986,9 +986,9 @@ impl PciDeviceConfig
     d.set_irq!(irq, 1_u8)
     vram_sz = if bar0_vram_size == 0_u64 then 16777216_u64 else bar0_vram_size end
     d.add_bar!(PciBar.mmio32(0_u8, bar0_vram_base, vram_sz, true))
-    d.add_bar!(PciBar.mmio32(2_u8, bar2_mmio_base, 4096_u64, false))
+    d.add_bar!(PciBar.mmio32(2_u8, bar2_mmio_base, 16384_u64, false))
     d.add_bar!(PciBar.mmio64(4_u8, bar4_virtio_base, 16384_u64, true))
-    _ = d.add_msix_cap!(msix_vectors, 2_u8, 0x0800_u32, 2_u8, 0x0C00_u32)
+    _ = d.add_msix_cap!(msix_vectors, 2_u8, 0x1000_u32, 2_u8, 0x2000_u32)
     _ = d.add_virtio_cap!(VIRTIO_PCI_CAP_COMMON_CFG, 4_u8, 0x0000_u32, 0x1000_u32, 0_u32)
     _ = d.add_virtio_cap!(VIRTIO_PCI_CAP_NOTIFY_CFG, 4_u8, 0x1000_u32, 0x1000_u32, 4_u32)
     _ = d.add_virtio_cap!(VIRTIO_PCI_CAP_ISR_CFG, 4_u8, 0x2000_u32, 0x1000_u32, 0_u32)

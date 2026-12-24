@@ -903,20 +903,24 @@ impl VirtualMachine
     end
 
     # 6b. VirtIO Net device (TAP if configured, else disconnected loopback-ready) + VmNetPipeline
-    net_devices = Array[virtio.VirtioNet].new
-    mut net_dev = if !cfg.tap_ifname.empty?
-      nd = try virtio.VirtioNet.open_tap(cfg.tap_ifname, cfg.mac_addr, cfg.net_queues, true)
-      if cfg.enable_vhost_net && !cfg.net_fw_enabled && !cfg.net_embedded_dhcp && !cfg.net_anti_spoof
-        _ = nd.attach_vhost_net!
-      end
-      take nd
-    else
-      virtio.VirtioNet.create_disconnected(cfg.mac_addr, cfg.net_queues, true)
-    end
     has_pipeline = cfg.net_fw_enabled || cfg.net_embedded_dhcp || cfg.net_anti_spoof ||
       cfg.net_quota_tx_bytes > 0_u64 || cfg.net_quota_rx_bytes > 0_u64 || cfg.net_quota_total_bytes > 0_u64 ||
       cfg.net_rate_tx_bps > 0_u64 || cfg.net_rate_rx_bps > 0_u64 || cfg.net_rate_max_pps > 0_u64 ||
       cfg.net_rate_max_syn_pps > 0_u64 || cfg.net_rate_max_bum_pps > 0_u64
+    # When inline userspace VmNetPipeline is active (L7 firewall / embedded DHCP / anti-spoof / quotas),
+    # use standard segmented/checksummed Ethernet frames (vnet_hdr=false) so L3/L4/L7 inspection sees
+    # valid IP lengths & checksums and Windows NetKVM.sys never receives partial-checksum GSO/TSO frames.
+    use_vnet_hdr = !has_pipeline
+    net_devices = Array[virtio.VirtioNet].new
+    mut net_dev = if !cfg.tap_ifname.empty?
+      nd = try virtio.VirtioNet.open_tap(cfg.tap_ifname, cfg.mac_addr, cfg.net_queues, use_vnet_hdr)
+      if cfg.enable_vhost_net && !has_pipeline
+        _ = nd.attach_vhost_net!
+      end
+      take nd
+    else
+      virtio.VirtioNet.create_disconnected(cfg.mac_addr, cfg.net_queues, use_vnet_hdr)
+    end
     if has_pipeline
       def_pol = if cfg.net_fw_default_deny then net_firewall.DefaultPolicy::DefaultDeny else net_firewall.DefaultPolicy::DefaultAllow end
       mut pipe = net_pipeline.VmNetPipeline.create_for_vm(
@@ -1127,8 +1131,8 @@ impl VirtualMachine
       vram_size = 16_u64 * 1048576_u64
       vga_pci_slot = pci_bus.alloc_dev_slot!
       vram_bar0_gpa = pci_bus.alloc_mmio32!(vram_size)
-      vga_bar2_gpa = pci_bus.alloc_mmio32!(4096_u64)
-      g_bar4 = pci_bus.alloc_mmio64!(16384_u64)
+      vga_bar2_gpa = pci_bus.alloc_mmio32!(16384_u64)
+      g_bar4 = pci_bus.alloc_mmio32!(16384_u64)
       g_irq = acpi.pci_prt_gsi(vga_pci_slot.to_u64, 0_u64).to_u8
       vram_res = try mem.alloc_vram_slot!(vram_bar0_gpa, vram_size, "bochs-vbe-vram")
       _ = try vm.set_user_memory_region!(vram_res.slot_id, 0_u32, vram_res.gpa, vram_res.size, vram_res.userspace_addr)
@@ -1144,14 +1148,14 @@ impl VirtualMachine
       virtio_slots.push!(VirtioPciSlot.new(
         pci_dev_slot: vga_pci_slot, pci_fn: 0_u8, msix_bar_idx: 2_u8,
         bar0_base: vram_bar0_gpa, bar0_size: vram_size,
-        bar2_base: vga_bar2_gpa, bar2_size: 4096_u64,
+        bar2_base: vga_bar2_gpa, bar2_size: 16384_u64,
         bar4_base: g_bar4, bar4_size: 16384_u64, irq_line: g_irq,
         kind: VSLOT_GPU2D, index: 0_u64, name: "virtio-vga".to_string,
-        msix_table: pci.MsixTable.create(4_u16, 0x0800_u32, 0x0C00_u32)
+        msix_table: pci.MsixTable.create(4_u16, 0x1000_u32, 0x2000_u32)
       ))
       _ = device_bus.register_pio!("bochs-vbe-dispi", VBE_DISPI_IOPORT_INDEX, 2_u16, DEV_KIND_BOCHS_VBE, 0_u32)
       _ = device_bus.register_pio!("bochs-vga-io", VGA_IOPORT_BASE, 32_u16, DEV_KIND_BOCHS_VBE, 0_u32)
-      _ = device_bus.register_mmio!("virtio-vga-bar2", vga_bar2_gpa, 4096_u64, DEV_KIND_BOCHS_VBE, g_vslot_id, 2_u8, true)
+      _ = device_bus.register_mmio!("virtio-vga-bar2", vga_bar2_gpa, 16384_u64, DEV_KIND_BOCHS_VBE, g_vslot_id, 2_u8, true)
       _ = device_bus.register_mmio!("virtio-gpu2d", g_bar4, 16384_u64, DEV_KIND_VIRTIO_MMIO, g_vslot_id, 4_u8, true)
       device_bus.register_irq_route!("virtio-vga", g_vslot_id, g_irq.to_u32, 4_u16, pci.pci_bdf(0_u64, vga_pci_slot.to_u64, 0_u64).to_u16)
     elsif cfg.enable_gpu_2d
@@ -2102,7 +2106,7 @@ impl VirtualMachine
     elsif reg.kind == DEV_KIND_BOCHS_VBE
       sidx = reg.device_id.to_u64
       off = addr - reg.base_gpa
-      if off >= 0x0800_u64 && sidx < @virtio_slots.size
+      if off >= 0x1000_u64 && sidx < @virtio_slots.size
         return @virtio_slots[sidx].msix_table.mmio_read(off, len)
       end
       return @bochs_vbe.mmio_read!(off, len)
@@ -2313,7 +2317,7 @@ impl VirtualMachine
     elsif reg.kind == DEV_KIND_BOCHS_VBE
       sidx = reg.device_id.to_u64
       off = addr - reg.base_gpa
-      if off >= 0x0800_u64 && sidx < @virtio_slots.size
+      if off >= 0x1000_u64 && sidx < @virtio_slots.size
         @virtio_slots[sidx].msix_table.mmio_write!(off, len, val)
         flush_pending_msix!(sidx)
       else
