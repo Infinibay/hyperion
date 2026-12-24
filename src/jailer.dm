@@ -234,7 +234,7 @@ pub struct SockFilter
   k: UInt32
 end
 
-pub enum DeviceCapability = KvmCore | VirtioBlk | VirtioNet | VirtioVsock | VirtioGpu | VirtioFs | TpmCrb | SerialConsole | VhostUser
+pub enum DeviceCapability = KvmCore | VirtioBlk | VirtioNet | VirtioVsock | VirtioGpu | VirtioFs | TpmCrb | SerialConsole | VhostUser | VmmRuntime
 
 pub enum SeccompAction = KillProcess | Trap | Errno(UInt16) | Allow
 
@@ -370,6 +370,63 @@ impl SeccompBuilder
         push_unique_u32!(mut @syscalls, SYS_MMAP)
         push_unique_u32!(mut @syscalls, SYS_MUNMAP)
         push_unique_u32!(mut @syscalls, SYS_CLOSE)
+      when DeviceCapability::VmmRuntime
+        # Threading, signals & scheduling for concurrent vCPU pthreads + reactor
+        push_unique_u32!(mut @syscalls, 56_u32)  # clone
+        push_unique_u32!(mut @syscalls, 435_u32) # clone3
+        push_unique_u32!(mut @syscalls, 334_u32) # rseq
+        push_unique_u32!(mut @syscalls, 273_u32) # set_robust_list
+        push_unique_u32!(mut @syscalls, 13_u32)  # rt_sigaction
+        push_unique_u32!(mut @syscalls, 14_u32)  # rt_sigprocmask
+        push_unique_u32!(mut @syscalls, 234_u32) # tgkill
+        push_unique_u32!(mut @syscalls, 200_u32) # tkill
+        push_unique_u32!(mut @syscalls, 186_u32) # gettid
+        push_unique_u32!(mut @syscalls, 39_u32)  # getpid
+        push_unique_u32!(mut @syscalls, 24_u32)  # sched_yield
+        push_unique_u32!(mut @syscalls, 203_u32) # sched_setaffinity
+        push_unique_u32!(mut @syscalls, 204_u32) # sched_getaffinity
+        push_unique_u32!(mut @syscalls, 35_u32)  # nanosleep
+        push_unique_u32!(mut @syscalls, 230_u32) # clock_nanosleep
+        push_unique_u32!(mut @syscalls, 157_u32) # prctl
+        push_unique_u32!(mut @syscalls, 131_u32) # sigaltstack
+        push_unique_u32!(mut @syscalls, 25_u32)  # mremap
+        # HyperionCtl AF_UNIX reactor, snapshot & pidfile filesystem ops
+        push_unique_u32!(mut @syscalls, 43_u32)  # accept
+        push_unique_u32!(mut @syscalls, 288_u32) # accept4
+        push_unique_u32!(mut @syscalls, 45_u32)  # recvfrom
+        push_unique_u32!(mut @syscalls, 44_u32)  # sendto
+        push_unique_u32!(mut @syscalls, 47_u32)  # recvmsg
+        push_unique_u32!(mut @syscalls, 46_u32)  # sendmsg
+        push_unique_u32!(mut @syscalls, 48_u32)  # shutdown
+        push_unique_u32!(mut @syscalls, 51_u32)  # getsockname
+        push_unique_u32!(mut @syscalls, 52_u32)  # getpeername
+        push_unique_u32!(mut @syscalls, 55_u32)  # getsockopt
+        push_unique_u32!(mut @syscalls, 54_u32)  # setsockopt
+        push_unique_u32!(mut @syscalls, 72_u32)  # fcntl
+        push_unique_u32!(mut @syscalls, 12_u32)  # brk
+        push_unique_u32!(mut @syscalls, 257_u32) # openat
+        push_unique_u32!(mut @syscalls, 262_u32) # newfstatat
+        push_unique_u32!(mut @syscalls, 332_u32) # statx
+        push_unique_u32!(mut @syscalls, 4_u32)   # stat
+        push_unique_u32!(mut @syscalls, 6_u32)   # lstat
+        push_unique_u32!(mut @syscalls, 21_u32)  # access
+        push_unique_u32!(mut @syscalls, 87_u32)  # unlink
+        push_unique_u32!(mut @syscalls, 263_u32) # unlinkat
+        push_unique_u32!(mut @syscalls, 82_u32)  # rename
+        push_unique_u32!(mut @syscalls, 264_u32) # renameat
+        push_unique_u32!(mut @syscalls, 77_u32)  # ftruncate
+        push_unique_u32!(mut @syscalls, 318_u32) # getrandom
+        push_unique_u32!(mut @syscalls, 293_u32) # pipe2
+        push_unique_u32!(mut @syscalls, 291_u32) # epoll_create1
+        push_unique_u32!(mut @syscalls, 283_u32) # timerfd_create
+        push_unique_u32!(mut @syscalls, 286_u32) # timerfd_settime
+        push_unique_u32!(mut @syscalls, 319_u32) # memfd_create
+        push_unique_u32!(mut @syscalls, 32_u32)  # dup
+        push_unique_u32!(mut @syscalls, 33_u32)  # dup2
+        push_unique_u32!(mut @syscalls, 292_u32) # dup3
+        push_unique_u32!(mut @syscalls, 8_u32)   # lseek
+        push_unique_u32!(mut @syscalls, 20_u32)  # writev
+        push_unique_u32!(mut @syscalls, 19_u32)  # readv
     end
   end
 

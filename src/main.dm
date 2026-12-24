@@ -133,14 +133,62 @@ end
 
 def cmd_img(argv: Array[String]) -> Int32
   if argv.size < 4_u64
-    puts("Usage: hyperion img <create|info|check|resize|snapshot|rebase|compact|convert> <path> [raw|qcow2] [size_mib|16M|1G] [extra]")
+    puts("Usage:")
+    puts("  hyperion img create <path> [raw|qcow2] [size_mib|16M|1G] [backing]")
+    puts("  hyperion img resize <path> <new_size_mib|32M|2G>")
+    puts("  hyperion img convert <src> <dst> [raw|qcow2]")
+    puts("  hyperion img snapshot <path> <name>")
+    puts("  hyperion img rebase <path> <backing>")
+    puts("  hyperion img info|check|compact <path>")
     return 2_i32
   end
   op = argv[2]
   path = argv[3]
-  fmt = if argv.size >= 5_u64 then argv[4] else "qcow2".to_string end
-  size_mib = if argv.size >= 6_u64 then parse_size_mib(argv[5], 1024_u64) else 1024_u64 end
-  extra = if argv.size >= 7_u64 then argv[6] else "".to_string end
+  mut fmt = "qcow2".to_string
+  mut size_mib = 1024_u64
+  mut extra = "".to_string
+
+  if op == "create"
+    if argv.size >= 5_u64
+      fmt = argv[4].to_string
+    end
+    if argv.size >= 6_u64
+      size_mib = parse_size_mib(argv[5], 1024_u64)
+    end
+    if argv.size >= 7_u64
+      extra = argv[6].to_string
+    end
+  elsif op == "resize"
+    if argv.size < 5_u64
+      eputs("hyperion img resize requires <new_size> (e.g., 32M or 32)")
+      return 2_i32
+    end
+    size_mib = parse_size_mib(argv[4], 0_u64)
+    if size_mib == 0_u64
+      eputs("hyperion img resize: invalid size '#{argv[4]}'")
+      return 2_i32
+    end
+  elsif op == "convert"
+    if argv.size < 5_u64
+      eputs("hyperion img convert requires <src> <dst> [raw|qcow2]")
+      return 2_i32
+    end
+    extra = argv[4].to_string
+    if argv.size >= 6_u64
+      fmt = argv[5].to_string
+    elsif extra.ends_with?(".raw") || extra.ends_with?(".img")
+      fmt = "raw".to_string
+    else
+      fmt = "qcow2".to_string
+    end
+  elsif op == "snapshot" || op == "rebase"
+    if argv.size < 5_u64
+      eputs("hyperion img #{op} requires <path> <arg>")
+      return 2_i32
+    end
+    extra = argv[4].to_string
+  end
+
   match subsystems.dispatch_img_command(op, path, fmt, size_mib, extra)
     when Ok(out)
       puts(out)
@@ -836,6 +884,18 @@ def run_io_reactor!(
       if pause_box[0].load == 0
         pause_box[0].store!(1)
         wake_all_vcpus!(vm_box, pthread_ids)
+        # Wait until all vCPU threads exit KVM_RUN (releasing kernel vcpu->mutex)
+        # so subsequent vm.snapshot / KVM_GET_REGS calls never deadlock.
+        mtx_box[0].unlock!
+        p_tries = 0_u64
+        while in_kvm_box[0].load > 0 && p_tries < 500_u64
+          mtx_box[0].lock!
+          wake_all_vcpus!(vm_box, pthread_ids)
+          mtx_box[0].unlock!
+          Clock.sleep_ms(1)
+          p_tries += 1_u64
+        end
+        mtx_box[0].lock!
       end
     elsif st == VmRunState::Running
       if pause_box[0].load != 0 && reset_box[0].load == 0
@@ -1318,13 +1378,14 @@ def cmd_run_spec(argv: Array[String]) -> Int32
     end
   end
 
-  if opts.sandbox
+  if opts.sandbox || vm.config.sandbox
     sb = jailer.SeccompBuilder.create(jailer.AUDIT_ARCH_X86_64, jailer.SeccompAction::KillProcess)
     sb.add_device_profile!(jailer.DeviceCapability::KvmCore)
     sb.add_device_profile!(jailer.DeviceCapability::VirtioBlk)
     sb.add_device_profile!(jailer.DeviceCapability::VirtioNet)
     sb.add_device_profile!(jailer.DeviceCapability::SerialConsole)
     sb.add_device_profile!(jailer.DeviceCapability::TpmCrb)
+    sb.add_device_profile!(jailer.DeviceCapability::VmmRuntime)
     match sb.build
       when Ok(prog)
         match prog.apply_live!

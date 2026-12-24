@@ -1102,6 +1102,8 @@ pub struct VmSpec
   fb_shm_path: String
   ctl_socket_path: String
   pidfile_path: String
+  enable_hyperbus: Bool
+  sandbox: Bool
 end
 
 def hex_nibble(b: UInt8) -> Int32
@@ -1200,7 +1202,9 @@ impl VmSpec
       fb_height: 720_u32,
       fb_shm_path: "".to_string,
       ctl_socket_path: "".to_string,
-      pidfile_path: "".to_string
+      pidfile_path: "".to_string,
+      enable_hyperbus: false,
+      sandbox: false
     )
   end
 
@@ -1332,6 +1336,8 @@ impl VmSpec
     if @vsock_enabled && @vsock_cid >= 3_u32
       cfg.with_vsock!(@vsock_cid)
     end
+    cfg.with_hyperbus!(@enable_hyperbus)
+    cfg.with_sandbox!(@sandbox)
     cfg
   end
 
@@ -1351,6 +1357,8 @@ impl VmSpec
     jb.kv_bool!("memoryBalloon", @memory_balloon)
     jb.kv_bool!("hyperv", @hyperv)
     jb.kv_bool!("secureBoot", @secure_boot)
+    jb.kv_bool!("enableHyperbus", @enable_hyperbus)
+    jb.kv_bool!("sandbox", @sandbox)
     jb.kv_str!("uefiFirmware", @uefi_firmware)
     jb.kv_str!("uefiVarsPath", @uefi_vars_path)
     if !@boot_once.empty?
@@ -1522,6 +1530,14 @@ impl VmSpec
     end
     if v = json.get_bool(raw, "enableAudio")
       spec.enable_audio = v
+    end
+    if v = json.get_bool(raw, "enableHyperbus")
+      spec.enable_hyperbus = v
+    elsif v = json.get_bool(raw, "enable_hyperbus")
+      spec.enable_hyperbus = v
+    end
+    if v = json.get_bool(raw, "sandbox")
+      spec.sandbox = v
     end
     if v = json.get_str(raw, "ctlSocketPath")
       spec.ctl_socket_path = v
