@@ -1411,6 +1411,7 @@ pub struct VirtioNet
   vnet_hdr: Bool
   pipeline: net_pipeline.VmNetPipeline
   rx_scratch: Array[UInt8]
+  pending_rx_replies: Array[Array[UInt8]]
   vlan_filter: Array[UInt16]
   rx_packets: UInt64
   tx_packets: UInt64
@@ -1454,9 +1455,9 @@ impl VirtioNet
     qp = if queue_pairs == 0_u16 then 1_u16 else queue_pairs end
     mut feats = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MRG_RXBUF
     if vnet_hdr
-      feats = feats | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM |
-        VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6 | VIRTIO_NET_F_HOST_ECN | VIRTIO_NET_F_HOST_UFO |
-        VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_GUEST_TSO6 | VIRTIO_NET_F_GUEST_ECN | VIRTIO_NET_F_GUEST_UFO
+      # Advertise spec-clean TX offloads (CSUM + HOST_TSO4/6). Omit deprecated UFO and
+      # GUEST_TSO/ECN/CSUM so Windows NetKVM.sys never receives unchecksummed/RSC frames.
+      feats = feats | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6
     end
     if qp > 1_u16
       # VirtIO 1.2 Section 5.1.3.1: VIRTIO_NET_F_MQ requires VIRTIO_NET_F_CTRL_VQ (bit 17).
@@ -1477,6 +1478,7 @@ impl VirtioNet
       vnet_hdr: vnet_hdr,
       pipeline: net_pipeline.VmNetPipeline.passthrough,
       rx_scratch: take rx_buf,
+      pending_rx_replies: Array[Array[UInt8]].new,
       vlan_filter: Array[UInt16].new,
       rx_packets: 0_u64,
       tx_packets: 0_u64,
@@ -1683,7 +1685,11 @@ impl VirtioNet
               should_forward = false
             when net_pipeline.TxPipelineAction::InjectReply(reply_eth)
               should_forward = false
-              _ = deliver_rx_raw!(mem, rx_q, reply_eth.as_ptr, reply_eth.size)
+              # Queue reply for asynchronous delivery on the RX path (with RX MSI-X vector)
+              # rather than mutating the RX virtqueue re-entrantly inside a TX kick.
+              if @pending_rx_replies.size < 64_u64
+                @pending_rx_replies.push!(reply_eth)
+              end
           end
         end
         if should_forward && @tap.valid?
@@ -1780,50 +1786,74 @@ impl VirtioNet
   # Evaluates inbound VmNetPipeline (Conntrack + RX Quota/BW) before delivering into guest RX virtqueue.
   pub def poll_rx_count!(mem: VirtioMemSpan, pair_idx: UInt16 = 0_u16) -> UInt32
     rx_q = pair_idx.to_u64 * 2_u64
-    return 0_u32 if !@tap.valid? || rx_q >= @transport.queues.size
+    return 0_u32 if rx_q >= @transport.queues.size
     return 0_u32 if !@transport.queues[rx_q].has_avail?(mem)
-    ev0 = @tap.poll(POLLIN, 0_i32) or return 0_u32
-    return 0_u32 if (ev0 & POLLIN) == 0_i32
 
     received = 0_u32
 
-    while @transport.queues[rx_q].has_avail?(mem)
-      if received > 0_u32
-        ev = @tap.poll(POLLIN, 0_i32) or break
-        break if (ev & POLLIN) == 0_i32
+    # 1. Drain any queued embedded DHCP / HTTP mock replies first on the RX path
+    if pair_idx == 0_u16 && @pending_rx_replies.size > 0_u64
+      mut remaining = Array[Array[UInt8]].new
+      ri = 0_u64
+      while ri < @pending_rx_replies.size
+        rep = @pending_rx_replies[ri]
+        if @transport.queues[rx_q].has_avail?(mem) && deliver_rx_raw!(mem, rx_q, rep.as_ptr, rep.size)
+          received += 1_u32
+        else
+          remaining.push!(rep)
+        end
+        ri += 1_u64
       end
-      n = @tap.read_raw!(@rx_scratch.as_mut_ptr, @rx_scratch.size.to_int) or break
-      break if n <= 0
+      @pending_rx_replies = take remaining
+    end
 
-      if @vnet_hdr
-        n_u64 = n.to_u64
-        if @pipeline.enabled && n_u64 > VIRTIO_NET_HDR_SIZE
-          eth_len = n_u64 - VIRTIO_NET_HDR_SIZE
-          mut eth_frame = Array[UInt8].new
-          eth_frame.resize!(eth_len)
-          kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, VIRTIO_NET_HDR_SIZE, eth_len)
-          if !@pipeline.process_rx_frame!(eth_frame, kvm_abi.clock_monotonic_ns)
-            next
+    if @tap.valid? && @transport.queues[rx_q].has_avail?(mem)
+      ev0 = match @tap.poll(POLLIN, 0_i32)
+        when Ok(v) then v
+        when Err(_) then 0_i32
+      end
+      if (ev0 & POLLIN) != 0_i32
+        tap_read_count = 0_u32
+        while @transport.queues[rx_q].has_avail?(mem)
+          if tap_read_count > 0_u32
+            ev = @tap.poll(POLLIN, 0_i32) or break
+            break if (ev & POLLIN) == 0_i32
+          end
+          n = @tap.read_raw!(@rx_scratch.as_mut_ptr, @rx_scratch.size.to_int) or break
+          break if n <= 0
+          tap_read_count += 1_u32
+
+          if @vnet_hdr
+            n_u64 = n.to_u64
+            if @pipeline.enabled && n_u64 > VIRTIO_NET_HDR_SIZE
+              eth_len = n_u64 - VIRTIO_NET_HDR_SIZE
+              mut eth_frame = Array[UInt8].new
+              eth_frame.resize!(eth_len)
+              kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, VIRTIO_NET_HDR_SIZE, eth_len)
+              if !@pipeline.process_rx_frame!(eth_frame, kvm_abi.clock_monotonic_ns)
+                next
+              end
+            end
+            if !deliver_rx_vnet_hdr!(mem, rx_q, @rx_scratch.as_ptr, n_u64)
+              break
+            end
+            received += 1_u32
+          else
+            n_u64 = n.to_u64
+            if @pipeline.enabled
+              mut eth_frame = Array[UInt8].new
+              eth_frame.resize!(n_u64)
+              kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, 0_u64, n_u64)
+              if !@pipeline.process_rx_frame!(eth_frame, kvm_abi.clock_monotonic_ns)
+                next
+              end
+            end
+            if !deliver_rx_raw!(mem, rx_q, @rx_scratch.as_ptr, n_u64)
+              break
+            end
+            received += 1_u32
           end
         end
-        if !deliver_rx_vnet_hdr!(mem, rx_q, @rx_scratch.as_ptr, n_u64)
-          break
-        end
-        received += 1_u32
-      else
-        n_u64 = n.to_u64
-        if @pipeline.enabled
-          mut eth_frame = Array[UInt8].new
-          eth_frame.resize!(n_u64)
-          kvm_abi.mem_copy(eth_frame.as_mut_ptr, 0_u64, @rx_scratch.as_ptr, 0_u64, n_u64)
-          if !@pipeline.process_rx_frame!(eth_frame, kvm_abi.clock_monotonic_ns)
-            next
-          end
-        end
-        if !deliver_rx_raw!(mem, rx_q, @rx_scratch.as_ptr, n_u64)
-          break
-        end
-        received += 1_u32
       end
     end
 

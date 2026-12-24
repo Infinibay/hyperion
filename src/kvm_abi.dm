@@ -1291,9 +1291,12 @@ pub def tap_open(ifname: StrView, vnet_hdr: Bool) -> Int32
     return rc
   end
   if vnet_hdr
-    # Configure exact 12-byte VirtIO 1.2 virtio_net_hdr_v1 size + CSUM/TSO4/TSO6/ECN/UFO offloads.
+    # Configure exact 12-byte VirtIO 1.2 virtio_net_hdr_v1 size.
+    # Keep kernel RX offloads (TUNSETOFFLOAD) at 0 so every host->guest RX frame has valid
+    # checksums and standard MTU framing (prevents Windows NetKVM.sys RSC/UFO BSODs while
+    # preserving guest->host TX CSUM/TSO4/TSO6 offloads).
     _ = tap_set_vnet_hdr_sz(fd, 12_i32)
-    _ = tap_set_offload(fd, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN | TUN_F_UFO)
+    _ = tap_set_offload(fd, 0_u64)
   end
   fd
 end
