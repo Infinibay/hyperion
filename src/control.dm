@@ -100,7 +100,10 @@ pub enum HyperionCtlCommand =
   NetFirewallAuditTail(UInt64) |
   NetFirewallSetPolicy(Bool, Bool) |
   NetQuotaUpdate(UInt64, UInt64, UInt64, Bool, Bool) |
-  NetRateLimitUpdate(UInt64, UInt64, UInt64, UInt64, UInt64)
+  NetRateLimitUpdate(UInt64, UInt64, UInt64, UInt64, UInt64) |
+  VmDebugTraceTail(UInt64) |
+  VmDebugDevices |
+  VmDebugResetSnapshot
 
 pub struct HyperionCtlRequest
   id: String
@@ -330,6 +333,13 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
     max_syn = (json.get_i64(raw, "max_syn_pps") ?? 0).to_u64
     max_bum = (json.get_i64(raw, "max_bum_pps") ?? 0).to_u64
     HyperionCtlCommand::NetRateLimitUpdate(tx_bps, rx_bps, max_pps, max_syn, max_bum)
+  elsif op == "vm.debug.trace_tail"
+    lim = (json.get_i64(raw, "limit") ?? 64).to_u64
+    HyperionCtlCommand::VmDebugTraceTail(lim)
+  elsif op == "vm.debug.devices"
+    HyperionCtlCommand::VmDebugDevices
+  elsif op == "vm.debug.reset_snapshot"
+    HyperionCtlCommand::VmDebugResetSnapshot
   else
     return Err("unknown HyperionCtl op '#{op}'")
   end
@@ -762,6 +772,15 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       end
       vm.net_devices[0].pipeline.update_rate_limits!(tx_bps, rx_bps, max_pps, max_syn, max_bum, kvm_abi.clock_monotonic_ns)
       HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json, "NET_QOS_UPDATED", "{}")
+
+    when HyperionCtlCommand::VmDebugTraceTail(limit)
+      HyperionCtlResponse.success(req.id, vm.debug.trace_tail_json(limit))
+
+    when HyperionCtlCommand::VmDebugDevices
+      HyperionCtlResponse.success(req.id, vm.debug.devices_json)
+
+    when HyperionCtlCommand::VmDebugResetSnapshot
+      HyperionCtlResponse.success(req.id, vm.debug.reset_snapshot_json)
   end
 end
 

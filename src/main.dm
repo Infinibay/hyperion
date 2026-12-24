@@ -28,6 +28,7 @@ import tpm
 import virtio
 import fb_shm
 import hda
+import debug_trace
 import boot
 import vmm
 import control
@@ -1060,7 +1061,8 @@ def run_vm_session!(
   ctl_box: Array[control.HyperionCtlServer],
   next_cfg_out: Array[vmm.VmConfig],
   hfb0_carry: Array[fb_shm.Hfb0Shm],
-  hau0_carry: Array[hda.Hau0Shm]
+  hau0_carry: Array[hda.Hau0Shm],
+  debug_carry: Array[debug_trace.DebugTracer]
 ) -> SessionOutcome
   total_vcpus = vm.vcpus.size
   vm_box = Array[vmm.VirtualMachine].with_capacity(1_u64)
@@ -1104,6 +1106,7 @@ def run_vm_session!(
     next_cfg_out.push!(vm_box[0].clone_config_for_reboot(true, true))
     vm_box[0].detach_hfb0_for_reboot!(hfb0_carry)
     vm_box[0].detach_hau0_for_reboot!(hau0_carry)
+    vm_box[0].detach_debug_for_reboot!(debug_carry, "guest-reset")
   end
 
   vm_box[0].shutdown_cleanup!
@@ -1136,7 +1139,8 @@ def run_vm_concurrent_loop!(
   next_cfg_out = Array[vmm.VmConfig].new
   hfb0_carry = Array[fb_shm.Hfb0Shm].new
   hau0_carry = Array[hda.Hau0Shm].new
-  outcome = run_vm_session!(take vm, ctl_box, next_cfg_out, hfb0_carry, hau0_carry)
+  debug_carry = Array[debug_trace.DebugTracer].new
+  outcome = run_vm_session!(take vm, ctl_box, next_cfg_out, hfb0_carry, hau0_carry, debug_carry)
 
   if outcome.should_reboot && next_cfg_out.size > 0_u64
     next_cfg = vmm.clone_vm_config(next_cfg_out[0], false, false, false)
@@ -1170,6 +1174,9 @@ def run_vm_concurrent_loop!(
     end
     if hau0_carry.size > 0_u64
       new_vm.attach_hau0_from_reboot!(hau0_carry, orig_audio_path)
+    end
+    if debug_carry.size > 0_u64
+      new_vm.attach_debug_from_reboot!(debug_carry)
     end
 
     match new_vm.boot_uefi!(uefi_code, uefi_vars)

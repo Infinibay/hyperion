@@ -20,6 +20,7 @@ import tpm
 import virtio
 import net_firewall
 import net_pipeline
+import debug_trace
 import boot
 import firmware
 import pflash
@@ -696,6 +697,7 @@ pub struct VirtualMachine
   last_error: String
   exit_profiler: obs.VmExitProfiler
   boot_ring: obs.BootRingBuffer
+  debug: debug_trace.DebugTracer
   hbus_regions: Array[hbus.LiveHBusRegion]
 end
 
@@ -1400,6 +1402,7 @@ impl VirtualMachine
       last_error: "".to_string,
       exit_profiler: exit_profiler,
       boot_ring: boot_ring,
+      debug: debug_trace.DebugTracer.create,
       hbus_regions: take hbus_regions
     )
     vm_obj.refresh_fw_cfg_bootorder!
@@ -1831,6 +1834,7 @@ impl VirtualMachine
 
       # 3. VirtIO-VGA BAR0 (Linear VRAM KVM memslot), BAR2 (Bochs-VBE + MSI-X), BAR4 (VirtIO GPU)
       if @has_vga_vram && ch.dev_slot == @vga_pci_slot && ch.fn_num == 0_u8
+        @debug.record!("virtio-vga", "bar_reloc", ch.bar_index.to_u64, ch.new_base, if ch.mem_enabled then 1_u64 else 0_u64 end)
         if ch.bar_index == 0_u8
           s_opt = @mem.slot_by_id(@vram_slot_id)
           if s_opt.some?
@@ -2072,7 +2076,12 @@ impl VirtualMachine
 
   pub def handle_mmio_read!(addr: UInt64, len: UInt32) -> UInt64
     reg_opt = @device_bus.lookup_mmio(addr)
-    return 0_u64 if reg_opt.none?
+    if reg_opt.none?
+      if addr >= 0xC0000000_u64
+        @debug.record_unmapped!(false, addr, len.to_u64)
+      end
+      return 0_u64
+    end
     reg = reg_opt.unwrap
     if reg.kind == DEV_KIND_PCI_ECAM
       return @pci_bus.ecam_read(addr, len)
@@ -2154,6 +2163,10 @@ impl VirtualMachine
           val = @balloon.mmio_read(off, len)
         elsif kind == VSLOT_GPU2D
           val = @gpu2d.mmio_read(off, len)
+          @debug.record_mmio_read!("virtio-vga", off, val)
+          if @debug.total_events < 200_u64 || off == 0x14_u64
+            @debug.record!("virtio-vga", "r", off, val, len.to_u64)
+          end
         end
         # Reading VirtIO ISR clears it; deassert level-triggered PCI INTx if no peer shares it
         if off >= VIRTIO_MMIO_ISR_OFF && off < VIRTIO_MMIO_DEVICE_OFF
@@ -2288,7 +2301,12 @@ impl VirtualMachine
 
   pub def handle_mmio_write!(addr: UInt64, len: UInt32, val: UInt64)
     reg_opt = @device_bus.lookup_mmio(addr)
-    return if reg_opt.none?
+    if reg_opt.none?
+      if addr >= 0xC0000000_u64
+        @debug.record_unmapped!(true, addr, val)
+      end
+      return
+    end
     reg = reg_opt.unwrap
     if reg.kind == DEV_KIND_PCI_ECAM
       @pci_bus.ecam_write!(addr, len, val)
@@ -2318,6 +2336,7 @@ impl VirtualMachine
       sidx = reg.device_id.to_u64
       off = addr - reg.base_gpa
       if off >= 0x1000_u64 && sidx < @virtio_slots.size
+        @debug.record!("virtio-vga", "msix_w", off, val, len.to_u64)
         @virtio_slots[sidx].msix_table.mmio_write!(off, len, val)
         flush_pending_msix!(sidx)
       else
@@ -2390,6 +2409,8 @@ impl VirtualMachine
         elsif kind == VSLOT_BALLOON
           irq_needed = @balloon.mmio_write!(off, len, val, span)
         elsif kind == VSLOT_GPU2D
+          @debug.record_mmio_write!("virtio-vga", off, val)
+          @debug.record!("virtio-vga", "w", off, val, len.to_u64)
           if @hfb0_devices.size > 0_u64
             irq_needed = @gpu2d.mmio_write_with_hfb0!(off, len, val, span, mut @hfb0_devices[0])
           else
@@ -3044,6 +3065,20 @@ impl VirtualMachine
       _ = @vm.pulse_irq(9_u32)
       @stats.irqs_injected += 1_u64
     end
+  end
+
+  pub def detach_debug_for_reboot!(out_box: Array[debug_trace.DebugTracer], reason: StrView)
+    @debug.snapshot_before_reset!(reason)
+    out_box.clear!
+    carried = @debug
+    @debug = debug_trace.DebugTracer.create
+    out_box.push!(take carried)
+  end
+
+  pub def attach_debug_from_reboot!(src_box: Array[debug_trace.DebugTracer])
+    return if src_box.size == 0_u64
+    carried = src_box.pop!
+    @debug = take carried
   end
 
   pub def request_reset!
