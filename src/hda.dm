@@ -1093,7 +1093,7 @@ impl HdaController
     elsif nid == 0x02_u8
       # DAC (Audio Output Converter)
       if param == 0x09_u8
-        0x0000_0405_u32 # Type=0 Output, FormatOverride | OutAmpPresent | Stereo
+        0x0000_041D_u32 # Type=0 Output, PowerCntrl | FormatOverride | AmpParamOverride | OutAmpPresent | Stereo
       elsif param == 0x0A_u8
         0x0002_0060_u32 # 16-bit PCM, 48 kHz + 44.1 kHz
       elsif param == 0x0B_u8
@@ -1119,7 +1119,7 @@ impl HdaController
     elsif nid == 0x04_u8
       # ADC (Audio Input Converter)
       if param == 0x09_u8
-        0x0010_0503_u32 # Type=1 Input, FormatOverride | ConnList | InAmpPresent | Stereo
+        0x0010_051B_u32 # Type=1 Input, PowerCntrl | ConnList | FormatOverride | AmpParamOverride | InAmpPresent | Stereo
       elsif param == 0x0A_u8
         0x0002_0040_u32 # 16-bit PCM, 48 kHz
       elsif param == 0x0B_u8
@@ -1347,6 +1347,13 @@ impl HdaController
       steps += 1_u64
     end
     @corbrp = rp.to_u16
+    # Intel HDA 1.0a §4.4.2.2: assert RINTFL at end of every CORB response batch
+    # (hardware idle-timeout interrupt) so guests with RINTCNT > batch_size (like
+    # Windows hdaudbus.sys/hdaudio.sys) never hang waiting for RIRB completion.
+    if steps > 0_u64 && (@rirbctl & 0x01_u8) != 0_u8
+      @rirb_pending_cnt = 0_u32
+      @rirbsts = @rirbsts | 0x01_u8
+    end
   end
 
   # ==========================================================================
