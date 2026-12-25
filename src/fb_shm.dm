@@ -536,6 +536,54 @@ impl Hfb0Shm
     kvm_abi.ptr_offset(@base, off)
   end
 
+  pub def inactive_slot_index -> UInt32
+    hfb0_inactive_slot((@active_index & 1_u32).to_u64).to_u32
+  end
+
+  pub def slot_offset(slot_idx: UInt32) -> UInt64
+    if (slot_idx & 1_u32) == 0_u32 then @buf0_offset else @buf1_offset end
+  end
+
+  pub def raw_base_ptr -> RawPtr = @base
+  pub def raw_slot_size -> UInt64 = @slot_size
+
+  # Commits a frame whose pixels were already copied lock-free into `slot_idx`.
+  pub def commit_prepared_frame!(
+    slot_idx: UInt32,
+    width: UInt32,
+    height: UInt32,
+    pixel_format: UInt32 = HFB0_FMT_BGRA
+  ) -> UInt64
+    return 0_u64 if !open? || width == 0_u32 || height == 0_u32
+    fmt = if pixel_format == HFB0_FMT_RGBA then HFB0_FMT_RGBA else HFB0_FMT_BGRA end
+    dst_stride = width * 4_u32
+    @flags = @flags | HFB0_FLAG_DISPLAY_ENABLED
+    @width = width
+    @height = height
+    @stride = dst_stride
+    @pixel_format = fmt
+
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_WIDTH, width)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_HEIGHT, height)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_STRIDE, dst_stride)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_PIXEL_FORMAT, fmt)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_DIRTY_X, 0_u32)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_DIRTY_Y, 0_u32)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_DIRTY_W, 0_u32)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_DIRTY_H, 0_u32)
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_FLAGS, @flags)
+
+    atomic.fence!(atomic.ORDER_RELEASE)
+    @active_index = slot_idx & 1_u32
+    kvm_abi.mem_write_u32(@base, HFB0_OFF_ACTIVE_INDEX, @active_index)
+
+    atomic.fence!(atomic.ORDER_RELEASE)
+    @frame_seq += 1_u64
+    kvm_abi.mem_write_u64(@base, HFB0_OFF_FRAME_SEQ, @frame_seq)
+    atomic.fence!(atomic.ORDER_RELEASE)
+    @frame_seq
+  end
+
   # Double-buffered frame publication with strict Release ordering:
   #   1. Copy pixels into inactive slot (tight width*4 stride for fast reader memcpy)
   #   2. Write width/height/stride/pixel_format/dirty rect & DISPLAY_ENABLED flag
@@ -710,6 +758,72 @@ end
 #       0x500..0x51F: Bochs VBE dispi registers (index = (off - 0x500) / 2)
 #       0x600..0x607: QEXT endianness register (size=8, LE=0x1E1E1E1E)
 #   - Zero-overhead dirty VRAM detection -> live Hfb0Shm publication!
+
+# Snapshot of a 32bpp Bochs-VBE -> HFB0 copy job so memcmp + memcpy run
+# completely outside the global VM mutex (zero vCPU stall on 8.3 MiB scans).
+pub struct BochsSyncPlan
+  active: Bool
+  mode_changed: Bool
+  src_base: RawPtr
+  prev_buf: RawPtr
+  hfb_base: RawPtr
+  dst_off: UInt64
+  next_idx: UInt32
+  width: UInt32
+  height: UInt32
+  src_stride: UInt64
+  row_bytes: UInt64
+  start_off: UInt64
+  bpp: UInt16
+end
+
+impl BochsSyncPlan
+  pub def empty -> BochsSyncPlan
+    BochsSyncPlan.new(
+      active: false, mode_changed: false,
+      src_base: Ffi.null, prev_buf: Ffi.null, hfb_base: Ffi.null,
+      dst_off: 0_u64, next_idx: 0_u32, width: 0_u32, height: 0_u32,
+      src_stride: 0_u64, row_bytes: 0_u64, start_off: 0_u64, bpp: 0_u16
+    )
+  end
+end
+
+# Runs the expensive 8.3 MiB memcmp + memcpy completely lock-free.
+# Returns true iff a new frame was copied into the inactive HFB0 slot.
+pub def execute_bochs_sync_unlocked(plan: BochsSyncPlan) -> Bool
+  return false if !plan.active || Ffi.null?(plan.src_base) || Ffi.null?(plan.hfb_base)
+  dirty = plan.mode_changed
+  if !dirty
+    if Ffi.null?(plan.prev_buf)
+      dirty = true
+    elsif plan.src_stride == plan.row_bytes
+      dirty = raw_memcmp(plan.src_base, plan.prev_buf, plan.row_bytes * plan.height.to_u64) != 0_i32
+    else
+      r = 0_u64
+      while r < plan.height.to_u64
+        sp = kvm_abi.ptr_offset(plan.src_base, r * plan.src_stride)
+        dp = kvm_abi.ptr_offset(plan.prev_buf, r * plan.row_bytes)
+        if raw_memcmp(sp, dp, plan.row_bytes) != 0_i32
+          dirty = true
+          break
+        end
+        r += 1_u64
+      end
+    end
+  end
+  return false if !dirty
+
+  if plan.src_stride == plan.row_bytes
+    kvm_abi.mem_copy(plan.hfb_base, plan.dst_off, plan.src_base, 0_u64, plan.row_bytes * plan.height.to_u64)
+  else
+    row = 0_u64
+    while row < plan.height.to_u64
+      kvm_abi.mem_copy(plan.hfb_base, plan.dst_off + row * plan.row_bytes, plan.src_base, row * plan.src_stride, plan.row_bytes)
+      row += 1_u64
+    end
+  end
+  true
+end
 
 pub struct BochsVbeDisplay
   vram_ptr: RawPtr
@@ -1078,6 +1192,60 @@ impl BochsVbeDisplay
       reg_idx = ((offset - BOCHS_MMIO_DISPI_OFF) / 2_u64).to_u16
       write_dispi_reg!(reg_idx, (val & 0xFFFF_u64).to_u16)
     end
+  end
+
+  # Fast lock-free 32bpp sync preparation (call under VM lock, execute unlocked, then commit under lock).
+  pub def prepare_sync_plan(hfb: Hfb0Shm) -> BochsSyncPlan
+    return BochsSyncPlan.empty if !enabled? || Ffi.null?(@vram_ptr) || !hfb.open? || @bpp != 32_u16
+    w = @xres.to_u32
+    h = @yres.to_u32
+    bypp = 4_u64
+    return BochsSyncPlan.empty if !bochs_vbe_mode_fits?(w.to_u64, h.to_u64, 32_u64, @vram_size)
+    row_bytes = w.to_u64 * 4_u64
+    return BochsSyncPlan.empty if !hfb0_frame_fits?(w.to_u64, h.to_u64, row_bytes, hfb.raw_slot_size)
+
+    vw = if @virt_width > @xres then @virt_width.to_u64 else @xres.to_u64 end
+    src_stride = vw * bypp
+    start_off = (@y_offset.to_u64 * vw + @x_offset.to_u64) * bypp
+    return BochsSyncPlan.empty if start_off >= @vram_size
+    needed_vram = (h.to_u64 - 1_u64) * src_stride + row_bytes
+    return BochsSyncPlan.empty if needed_vram > @vram_size - start_off
+
+    mode_changed = @force_dirty ||
+      w != @last_pub_w ||
+      h != @last_pub_h ||
+      @bpp != @last_pub_bpp ||
+      start_off != @last_pub_off ||
+      hfb.current_frame_seq == 0_u64
+
+    next_idx = hfb.inactive_slot_index
+    BochsSyncPlan.new(
+      active: true,
+      mode_changed: mode_changed,
+      src_base: kvm_abi.ptr_offset(@vram_ptr, start_off),
+      prev_buf: hfb.active_buf_ptr,
+      hfb_base: hfb.raw_base_ptr,
+      dst_off: hfb.slot_offset(next_idx),
+      next_idx: next_idx,
+      width: w,
+      height: h,
+      src_stride: src_stride,
+      row_bytes: row_bytes,
+      start_off: start_off,
+      bpp: @bpp
+    )
+  end
+
+  pub def commit_sync_plan!(plan: BochsSyncPlan, mut hfb: Hfb0Shm) -> UInt64
+    seq = hfb.commit_prepared_frame!(plan.next_idx, plan.width, plan.height, HFB0_FMT_BGRA)
+    if seq > 0_u64
+      @last_pub_w = plan.width
+      @last_pub_h = plan.height
+      @last_pub_bpp = plan.bpp
+      @last_pub_off = plan.start_off
+      @force_dirty = false
+    end
+    seq
   end
 
   # Detects dirty linear VRAM and publishes directly into Hfb0Shm (BGRA/BGRX native).

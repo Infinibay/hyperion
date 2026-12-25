@@ -869,6 +869,7 @@ def run_io_reactor!(
   pthread_ids: Array[atomic.AtomicI64]
 ) -> Int32
   ticks = 0_u64
+  last_vbe_sync_ns = 0_i64
   while stop_box[0].load == 0
     # 1. Check SIGTERM / SIGINT flags
     if sys.check_flag?(sys.SIGTERM) || sys.check_flag?(sys.SIGINT)
@@ -929,7 +930,26 @@ def run_io_reactor!(
     if frame_seq > 0_u64 && ctl_box.size > 0_u64
       ctl_box[0].broadcast_frame_ready!(frame_seq)
     end
+
+    # Pace Bochs-VBE 32bpp VRAM scan to 60 Hz (every 16ms) and execute the 8.3 MiB memcmp + memcpy
+    # completely OUTSIDE mtx_box[0] so vCPU threads never stall on display capture!
+    now_ns = Clock.monotonic_ns
+    sync_plan = if now_ns - last_vbe_sync_ns >= 16_000_000 || last_vbe_sync_ns == 0
+      last_vbe_sync_ns = now_ns
+      vm_box[0].prepare_bochs_sync_plan
+    else
+      fb_shm.BochsSyncPlan.empty
+    end
     mtx_box[0].unlock!
+
+    if sync_plan.active && fb_shm.execute_bochs_sync_unlocked(sync_plan)
+      mtx_box[0].lock!
+      vbe_seq = vm_box[0].commit_bochs_sync_plan!(sync_plan)
+      if vbe_seq > 0_u64 && ctl_box.size > 0_u64
+        ctl_box[0].broadcast_frame_ready!(vbe_seq)
+      end
+      mtx_box[0].unlock!
+    end
 
     ticks += 1_u64
     if audio_busy

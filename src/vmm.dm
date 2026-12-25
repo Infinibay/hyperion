@@ -2085,13 +2085,17 @@ impl VirtualMachine
     end
     reg = reg_opt.unwrap
     if reg.kind == DEV_KIND_PCI_ECAM
-      return @pci_bus.ecam_read(addr, len)
+      v = @pci_bus.ecam_read(addr, len)
+      @debug.record_mmio_read!("pci-ecam", addr - reg.base_gpa, v)
+      return v
     elsif reg.kind == DEV_KIND_PFLASH
       if @pflash_devices.size > 0_u64
         return @pflash_devices[0].mmio_read!(addr, len)
       end
     elsif reg.kind == DEV_KIND_HPET
-      return @hpet.mmio_read(addr, len)
+      v = @hpet.mmio_read(addr, len)
+      @debug.record_mmio_read!("hpet", addr - reg.base_gpa, v)
+      return v
     elsif reg.kind == DEV_KIND_AHCI
       if @ahci_devices.size > 0_u64
         return @ahci_devices[0].mmio_read(addr, len)
@@ -2107,7 +2111,9 @@ impl VirtualMachine
            off == hda.HDA_SD1_LPIB_ALIAS
           poll_audio_fast!
         end
-        return @hda_devices[0].mmio_read(addr, len)
+        v = @hda_devices[0].mmio_read(addr, len)
+        @debug.record_mmio_read!("ich9-hda", off, v)
+        return v
       end
     elsif reg.kind == DEV_KIND_TPM_CRB
       return @tpm.mmio_read(addr, len)
@@ -2119,7 +2125,9 @@ impl VirtualMachine
       if off >= 0x1000_u64 && sidx < @virtio_slots.size
         return @virtio_slots[sidx].msix_table.mmio_read(off, len)
       end
-      return @bochs_vbe.mmio_read!(off, len)
+      v = @bochs_vbe.mmio_read!(off, len)
+      @debug.record_mmio_read!("bochs-vbe", off, v)
+      return v
     elsif reg.kind == DEV_KIND_IVSHMEM
       didx = reg.device_id.to_u64
       if didx < @shm_devices.size
@@ -2756,6 +2764,29 @@ impl VirtualMachine
 
   # Polls host-side background I/O (HDA audio DMA, Bochs-VBE -> HFB0, TAP RX, channels, vsock, HPET).
   # Returns the new HFB0 frame_seq if a new frame was published (else 0).
+  pub def prepare_bochs_sync_plan -> fb_shm.BochsSyncPlan
+    if @hfb0_devices.size == 0_u64 || @gpu2d.scanout.resource_id != 0_u32 || !@bochs_vbe.enabled?
+      return fb_shm.BochsSyncPlan.empty
+    end
+    @bochs_vbe.prepare_sync_plan(@hfb0_devices[0])
+  end
+
+  pub def commit_bochs_sync_plan!(plan: fb_shm.BochsSyncPlan) -> UInt64
+    return 0_u64 if @hfb0_devices.size == 0_u64 || @gpu2d.scanout.resource_id != 0_u32
+    seq = @bochs_vbe.commit_sync_plan!(plan, mut @hfb0_devices[0])
+    if seq > 0_u64
+      if plan.width != @framebuffer.width || plan.height != @framebuffer.height
+        @framebuffer.width = plan.width
+        @framebuffer.height = plan.height
+        @framebuffer.stride = plan.width * 4_u32
+      end
+      if seq > @last_hfb0_seq
+        @last_hfb0_seq = seq
+      end
+    end
+    seq
+  end
+
   pub def poll_background_io! -> UInt64
     span = virtio_mem_span
     new_frame_seq = 0_u64
@@ -2767,10 +2798,12 @@ impl VirtualMachine
       end
     end
 
-    # 1. Bochs-VBE linear VRAM -> HFB0 SHM sync (active during UEFI GOP / pre-DRM / Win BasicDisplay)
+    # 1. Bochs-VBE linear VRAM -> HFB0 SHM sync:
+    #    32bpp fast path is prepared/executed lock-free outside mtx_box[0] in main.dm (60 Hz);
+    #    only non-32bpp legacy boot modes fall back to inline sync_to_hfb0!.
     if @hfb0_devices.size > 0_u64
       gpu_owning_scanout = @gpu2d.scanout.resource_id != 0_u32
-      if !gpu_owning_scanout && @bochs_vbe.enabled?
+      if !gpu_owning_scanout && @bochs_vbe.enabled? && @bochs_vbe.bpp != 32_u16
         _ = @bochs_vbe.sync_to_hfb0!(mut @hfb0_devices[0])
       end
       cw = @hfb0_devices[0].current_width
