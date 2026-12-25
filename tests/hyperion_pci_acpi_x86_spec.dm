@@ -193,6 +193,18 @@ describe "pci" do
       expect(blk_cfg.mem_enabled?).to_be_true
       expect(blk_cfg.io_enabled?).to_be_true
 
+      # Regression: 32-bit Command+Status write (as performed by Windows pci.sys) must NEVER clear
+      # PCI Status bit 4 (Capabilities List, 0x06=0x10), Capabilities Ptr (0x34), or Subsystem IDs (0x2C..0x2F).
+      expect((blk_cfg.read_u16(0x06_u16) & 0x0010_u16).to_u64).to_eq(0x10_u64)
+      orig_cap_ptr = blk_cfg.read_u8(0x34_u16)
+      orig_subsys = blk_cfg.read_u32(0x2C_u16)
+      blk_cfg.write_u32!(0x04_u16, 0x0000_0007_u32)
+      expect((blk_cfg.read_u16(0x06_u16) & 0x0010_u16).to_u64).to_eq(0x10_u64)
+      blk_cfg.write_u8!(0x34_u16, 0_u8)
+      expect(blk_cfg.read_u8(0x34_u16).to_u64).to_eq(orig_cap_ptr.to_u64)
+      blk_cfg.write_u32!(0x2C_u16, 0_u32)
+      expect(blk_cfg.read_u32(0x2C_u16).to_u64).to_eq(orig_subsys.to_u64)
+
       shm_desc = pci.PciShmDevice.create("spec-shm", "/dev/shm/spec.shm", 64_u64 * 1048576_u64, 0_u32, 11_u8)
       reg_shm = q35.register_shm_device!(shm_desc)
       expect(reg_shm.bar2_size).to_eq(64_u64 * 1048576_u64)

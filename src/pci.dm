@@ -1114,12 +1114,26 @@ impl PciDeviceConfig
 
   pub def write_u8!(reg: UInt16, val: UInt8)
     return if reg >= 4096_u16
-    # Vendor/Device ID (0x00..0x03), Revision/Class (0x08..0x0B), Header Type (0x0E) are read-only
+    # PCI 3.0 Header Read-Only fields:
+    # - 0x00..0x03: Vendor ID / Device ID
+    # - 0x06:       Status low byte (bit 4 = Capabilities List, RO — must never be cleared by 32-bit CMD+STS writes!)
+    # - 0x08..0x0B: Revision ID / Prog IF / Subclass / Class Code
+    # - 0x0E:       Header Type
+    # - 0x2C..0x2F: Subsystem Vendor ID / Subsystem ID
+    # - 0x30..0x33: Expansion ROM BAR (unimplemented, reads 0)
+    # - 0x34..0x37: Capabilities Pointer + Reserved
+    # - 0x3D..0x3F: Interrupt Pin / Min_Gnt / Max_Lat
     return if reg < 0x04_u16
+    return if reg == 0x06_u16
+    if reg == 0x07_u16
+      # Status high byte: bits 15,14,13,12,11,8 (0xF9) are RW1C; bits 10:9 (DEVSEL) are RO.
+      @config[0x07] = @config[0x07] & ((val & 0xF9_u8) ^ 0xFF_u8)
+      return
+    end
     return if reg >= 0x08_u16 && reg <= 0x0B_u16
     return if reg == 0x0E_u16
-    # Expansion ROM BAR (0x30..0x33) is unimplemented (reads 0)
-    return if reg >= 0x30_u16 && reg <= 0x33_u16
+    return if reg >= 0x2C_u16 && reg <= 0x37_u16
+    return if reg >= 0x3D_u16 && reg <= 0x3F_u16
 
     # MSI-X Message Control: Table Size (bits 10:0) is RO; Enable (bit 15) & Function Mask (bit 14) are RW
     if @msix_cap_off != 0_u8

@@ -1884,6 +1884,7 @@ impl VirtualMachine
       si = 0_u64
       while si < @virtio_slots.size
         if @virtio_slots[si].pci_dev_slot == ch.dev_slot && @virtio_slots[si].pci_fn == ch.fn_num
+          @debug.record!(@virtio_slots[si].name, "bar_reloc", ch.bar_index.to_u64, ch.new_base, if ch.mem_enabled then 1_u64 else 0_u64 end)
           if ch.bar_index == 0_u8
             _ = @device_bus.relocate_mmio_u32!(DEV_KIND_MSIX_TABLE, si.to_u32, 0_u8, ch.new_base, ch.mem_enabled)
             if ch.new_base != 0_u64
@@ -2163,11 +2164,8 @@ impl VirtualMachine
           val = @balloon.mmio_read(off, len)
         elsif kind == VSLOT_GPU2D
           val = @gpu2d.mmio_read(off, len)
-          @debug.record_mmio_read!("virtio-vga", off, val)
-          if @debug.total_events < 200_u64 || off == 0x14_u64
-            @debug.record!("virtio-vga", "r", off, val, len.to_u64)
-          end
         end
+        @debug.record_mmio_read!(@virtio_slots[sidx].name, off, val)
         # Reading VirtIO ISR clears it; deassert level-triggered PCI INTx if no peer shares it
         if off >= VIRTIO_MMIO_ISR_OFF && off < VIRTIO_MMIO_DEVICE_OFF
           sync_pci_gsi_level!(@virtio_slots[sidx].irq_line)
@@ -2355,6 +2353,7 @@ impl VirtualMachine
       sidx = reg.device_id.to_u64
       if sidx < @virtio_slots.size
         off = addr - @virtio_slots[sidx].bar0_base
+        @debug.record!(@virtio_slots[sidx].name, "msix_w", off, val, len.to_u64)
         @virtio_slots[sidx].msix_table.mmio_write!(off, len, val)
         flush_pending_msix!(sidx)
       end
@@ -2380,6 +2379,10 @@ impl VirtualMachine
         kind = @virtio_slots[sidx].kind
         didx = @virtio_slots[sidx].index
         off = addr - @virtio_slots[sidx].bar4_base
+        @debug.record_mmio_write!(@virtio_slots[sidx].name, off, val)
+        if off == 0x14_u64
+          @debug.record!(@virtio_slots[sidx].name, "status", val, sidx, kind.to_u64)
+        end
         span = virtio_mem_span
         irq_needed = false
         if kind == VSLOT_BLK && didx < @blk_devices.size
