@@ -3397,8 +3397,14 @@ impl VirtioGpu2d
     h = if height < 64_u32 then 64_u32 elsif height > 4320_u32 then 4320_u32 else height end
     @width = w
     @height = h
-    @scanout.width = w
-    @scanout.height = h
+    # Do NOT clobber active scanout dimensions while a guest resource is still bound —
+    # otherwise flush_to_hfb0! crops the top-left (w x h) out of the larger guest desktop!
+    # The guest updates @scanout.width/height via VIRTIO_GPU_CMD_SET_SCANOUT once it handles
+    # VIRTIO_GPU_EVENT_DISPLAY.
+    if @scanout.resource_id == 0_u32
+      @scanout.width = w
+      @scanout.height = h
+    end
     @edid = fb_shm.build_edid_128(w, h)
     @events_read = @events_read | VIRTIO_GPU_EVENT_DISPLAY
     @transport.raise_config_irq!
