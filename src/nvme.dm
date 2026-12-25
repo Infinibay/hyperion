@@ -363,7 +363,7 @@ impl NvmeCqe
   end
 
   pub def status_word -> UInt16
-    (status_code << 1_u16) | (if @phase then 1_u16 else 0_u16 end)
+    (@status_code << 1_u16) | (if @phase then 1_u16 else 0_u16 end)
   end
 
   pub def success? -> Bool

@@ -2078,9 +2078,7 @@ impl VirtualMachine
   pub def handle_mmio_read!(addr: UInt64, len: UInt32) -> UInt64
     reg_opt = @device_bus.lookup_mmio(addr)
     if reg_opt.none?
-      if addr >= 0xC0000000_u64
-        @debug.record_unmapped!(false, addr, len.to_u64)
-      end
+      @debug.record_unmapped!(false, addr, len.to_u64)
       return 0_u64
     end
     reg = reg_opt.unwrap
@@ -2090,7 +2088,9 @@ impl VirtualMachine
       return v
     elsif reg.kind == DEV_KIND_PFLASH
       if @pflash_devices.size > 0_u64
-        return @pflash_devices[0].mmio_read!(addr, len)
+        v = @pflash_devices[0].mmio_read!(addr, len)
+        @debug.record_mmio_read!("pflash", addr - reg.base_gpa, v)
+        return v
       end
     elsif reg.kind == DEV_KIND_HPET
       v = @hpet.mmio_read(addr, len)
@@ -2098,7 +2098,9 @@ impl VirtualMachine
       return v
     elsif reg.kind == DEV_KIND_AHCI
       if @ahci_devices.size > 0_u64
-        return @ahci_devices[0].mmio_read(addr, len)
+        v = @ahci_devices[0].mmio_read(addr, len)
+        @debug.record_mmio_read!("ahci", addr - reg.base_gpa, v)
+        return v
       end
     elsif reg.kind == DEV_KIND_HDA
       if @hda_devices.size > 0_u64
@@ -2116,14 +2118,20 @@ impl VirtualMachine
         return v
       end
     elsif reg.kind == DEV_KIND_TPM_CRB
-      return @tpm.mmio_read(addr, len)
+      v = @tpm.mmio_read(addr, len)
+      @debug.record_mmio_read!("tpm-crb", addr - reg.base_gpa, v)
+      return v
     elsif reg.kind == DEV_KIND_FRAMEBUFFER
-      return @framebuffer.mmio_read(addr, len)
+      v = @framebuffer.mmio_read(addr, len)
+      @debug.record_mmio_read!("framebuffer", addr - reg.base_gpa, v)
+      return v
     elsif reg.kind == DEV_KIND_BOCHS_VBE
       sidx = reg.device_id.to_u64
       off = addr - reg.base_gpa
       if off >= 0x1000_u64 && sidx < @virtio_slots.size
-        return @virtio_slots[sidx].msix_table.mmio_read(off, len)
+        v = @virtio_slots[sidx].msix_table.mmio_read(off, len)
+        @debug.record_mmio_read!("bochs-msix", off, v)
+        return v
       end
       v = @bochs_vbe.mmio_read!(off, len)
       @debug.record_mmio_read!("bochs-vbe", off, v)
@@ -2131,19 +2139,24 @@ impl VirtualMachine
     elsif reg.kind == DEV_KIND_IVSHMEM
       didx = reg.device_id.to_u64
       if didx < @shm_devices.size
-        return @shm_devices[didx].mmio_read(addr, len)
+        v = @shm_devices[didx].mmio_read(addr, len)
+        @debug.record_mmio_read!("ivshmem", addr - reg.base_gpa, v)
+        return v
       end
     elsif reg.kind == DEV_KIND_MSIX_TABLE
       sidx = reg.device_id.to_u64
       if sidx < @virtio_slots.size
         off = addr - @virtio_slots[sidx].bar0_base
-        return @virtio_slots[sidx].msix_table.mmio_read(off, len)
+        v = @virtio_slots[sidx].msix_table.mmio_read(off, len)
+        @debug.record_mmio_read!("msix-table", off, v)
+        return v
       end
     elsif reg.kind == DEV_KIND_VIRTIO_VSOCK
       sidx = reg.device_id.to_u64
       if sidx < @virtio_slots.size && @vsock_devices.size > 0_u64
         off = addr - @virtio_slots[sidx].bar4_base
         val = @vsock_devices[0].mmio_read(off, len)
+        @debug.record_mmio_read!("virtio-vsock", off, val)
         if off >= VIRTIO_MMIO_ISR_OFF && off < VIRTIO_MMIO_DEVICE_OFF
           sync_pci_gsi_level!(@virtio_slots[sidx].irq_line)
         end
