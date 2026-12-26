@@ -26,7 +26,7 @@ def json_extract_str(raw: StrView, key: StrView) -> Option[String]
   needle = "\"#{key}\""
   pos_opt = raw.find(needle)
   return None if pos_opt.none?
-  pos = pos_opt.unwrap + needle.byte_len
+  pos = pos_opt + needle.byte_len
   n = raw.byte_len
   while pos < n && (raw[pos] == 0x20_u8 || raw[pos] == 0x09_u8 || raw[pos] == 0x3A_u8)
     pos += 1
@@ -46,7 +46,7 @@ def json_extract_i64(raw: StrView, key: StrView) -> Option[Int64]
   needle = "\"#{key}\""
   pos_opt = raw.find(needle)
   return None if pos_opt.none?
-  pos = pos_opt.unwrap + needle.byte_len
+  pos = pos_opt + needle.byte_len
   n = raw.byte_len
   while pos < n && (raw[pos] == 0x20_u8 || raw[pos] == 0x09_u8 || raw[pos] == 0x3A_u8)
     pos += 1

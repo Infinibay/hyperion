@@ -244,6 +244,50 @@ end
 # Valid 128-byte EDID 1.3 Generator (60 Hz CVT-RB DTD + Exact Checksum)
 # ============================================================================
 
+def write_edid_dtd!(mut edid: Array[UInt8], off: UInt64, width: UInt32, height: UInt32)
+  w = if width < 64_u32 then 64_u32 elsif width > 4095_u32 then 4095_u32 else width end
+  h = if height < 64_u32 then 64_u32 elsif height > 4095_u32 then 4095_u32 else height end
+
+  # CVT-RB timings (at 3840x2160@60: htotal=4000, vtotal=2222 -> pclk=533.28 MHz <= 600 MHz)
+  hblank: UInt32 = 160_u32
+  vblank: UInt32 = if h >= 2000_u32 then 62_u32 elsif h >= 1400_u32 then 41_u32 else 38_u32 end
+  hsync_off: UInt32 = 48_u32
+  hsync_pw: UInt32 = 32_u32
+  vsync_off: UInt32 = 3_u32
+  vsync_pw: UInt32 = 6_u32
+
+  htotal = w.to_u64 + hblank.to_u64
+  vtotal = h.to_u64 + vblank.to_u64
+  pclk_raw = (htotal * vtotal * 60_u64) / 10000_u64
+  pclk_10khz = if pclk_raw < 1_u64 then 1_u64 elsif pclk_raw > 65535_u64 then 65535_u64 else pclk_raw end
+
+  edid[off + 0_u64] = (pclk_10khz & 0xFF_u64).to_u8
+  edid[off + 1_u64] = ((pclk_10khz >> 8_u64) & 0xFF_u64).to_u8
+  edid[off + 2_u64] = (w & 0xFF_u32).to_u8
+  edid[off + 3_u64] = (hblank & 0xFF_u32).to_u8
+  edid[off + 4_u64] = ((((w >> 8_u32) & 0x0F_u32) << 4_u32) | ((hblank >> 8_u32) & 0x0F_u32)).to_u8
+  edid[off + 5_u64] = (h & 0xFF_u32).to_u8
+  edid[off + 6_u64] = (vblank & 0xFF_u32).to_u8
+  edid[off + 7_u64] = ((((h >> 8_u32) & 0x0F_u32) << 4_u32) | ((vblank >> 8_u32) & 0x0F_u32)).to_u8
+  edid[off + 8_u64] = (hsync_off & 0xFF_u32).to_u8
+  edid[off + 9_u64] = (hsync_pw & 0xFF_u32).to_u8
+  edid[off + 10_u64] = (((vsync_off & 0x0F_u32) << 4_u32) | (vsync_pw & 0x0F_u32)).to_u8
+  b11_hi = (((hsync_off >> 8_u32) & 0x03_u32) << 6_u32) | (((hsync_pw >> 8_u32) & 0x03_u32) << 4_u32)
+  b11_lo = (((vsync_off >> 4_u32) & 0x03_u32) << 2_u32) | ((vsync_pw >> 4_u32) & 0x03_u32)
+  edid[off + 11_u64] = (b11_hi | b11_lo).to_u8
+
+  h_mm = (w * 26_u32) / 100_u32
+  v_mm = (h * 26_u32) / 100_u32
+  h_mm = if h_mm > 4095_u32 then 4095_u32 else h_mm end
+  v_mm = if v_mm > 4095_u32 then 4095_u32 else v_mm end
+  edid[off + 12_u64] = (h_mm & 0xFF_u32).to_u8
+  edid[off + 13_u64] = (v_mm & 0xFF_u32).to_u8
+  edid[off + 14_u64] = ((((h_mm >> 8_u32) & 0x0F_u32) << 4_u32) | ((v_mm >> 8_u32) & 0x0F_u32)).to_u8
+  edid[off + 15_u64] = 0_u8
+  edid[off + 16_u64] = 0_u8
+  edid[off + 17_u64] = 0x1E_u8 # Digital separate sync, +H +V
+end
+
 pub def build_edid_128(width: UInt32, height: UInt32) -> Array[UInt8]
   w = if width < 64_u32 then 64_u32 elsif width > 4095_u32 then 4095_u32 else width end
   h = if height < 64_u32 then 64_u32 elsif height > 4095_u32 then 4095_u32 else height end
@@ -277,11 +321,9 @@ pub def build_edid_128(width: UInt32, height: UInt32) -> Array[UInt8]
   edid[19] = 3_u8
   # 20: Digital input
   edid[20] = 0x80_u8
-  # 21..22: Physical screen size in cm (~96 DPI)
-  h_cm = w / 38_u32
-  v_cm = h / 38_u32
-  edid[21] = (if h_cm < 10_u32 then 10_u32 elsif h_cm > 255_u32 then 255_u32 else h_cm end).to_u8
-  edid[22] = (if v_cm < 10_u32 then 10_u32 elsif v_cm > 255_u32 then 255_u32 else v_cm end).to_u8
+  # 21..22: Physical screen size in cm (~27" 16:9 display)
+  edid[21] = 60_u8
+  edid[22] = 34_u8
   # 23: Gamma 2.2 (120)
   edid[23] = 120_u8
   # 24: Feature support (bit 1 = preferred timing mode in DTD 1)
@@ -304,77 +346,48 @@ pub def build_edid_128(width: UInt32, height: UInt32) -> Array[UInt8]
   edid[36] = 0x08_u8
   edid[37] = 0x00_u8
 
-  # 38..53: Unused standard timing slots (0x01, 0x01)
-  si = 38_u64
-  while si < 54_u64
-    edid[si] = 0x01_u8
-    si += 1_u64
+  # 38..53: 8 Standard Timing Identifiers (all @ 60 Hz) so Windows/Linux expose full mode list:
+  # 1920x1080 (16:9), 1600x900 (16:9), 1680x1050 (16:10), 1440x900 (16:10),
+  # 1280x720 (16:9), 1280x800 (16:10), 1280x1024 (5:4), 1920x1200 (16:10)
+  edid[38] = 0xD1_u8; edid[39] = 0xC0_u8 # 1920x1080 @ 60Hz (16:9)
+  edid[40] = 0xA9_u8; edid[41] = 0xC0_u8 # 1600x900  @ 60Hz (16:9)
+  edid[42] = 0xB3_u8; edid[43] = 0x00_u8 # 1680x1050 @ 60Hz (16:10)
+  edid[44] = 0x95_u8; edid[45] = 0x00_u8 # 1440x900  @ 60Hz (16:10)
+  edid[46] = 0x81_u8; edid[47] = 0xC0_u8 # 1280x720  @ 60Hz (16:9)
+  edid[48] = 0x81_u8; edid[49] = 0x00_u8 # 1280x800  @ 60Hz (16:10)
+  edid[50] = 0x81_u8; edid[51] = 0x80_u8 # 1280x1024 @ 60Hz (5:4)
+  edid[52] = 0xD1_u8; edid[53] = 0x00_u8 # 1920x1200 @ 60Hz (16:10)
+
+  # 54..71: DTD #1 — Preferred mode (w x h @ 60 Hz)
+  write_edid_dtd!(mut edid, 54_u64, w, h)
+
+  # 72..89: DTD #2 — 3840x2160 @ 60 Hz (4K UHD) or 1920x1080 if preferred is already 4K
+  if w == 3840_u32 && h == 2160_u32
+    write_edid_dtd!(mut edid, 72_u64, 1920_u32, 1080_u32)
+  else
+    write_edid_dtd!(mut edid, 72_u64, 3840_u32, 2160_u32)
   end
 
-  # 54..71: Detailed Timing Descriptor #1 (Preferred mode: w x h @ 60 Hz CVT-RB)
-  hblank: UInt32 = 160_u32
-  vblank: UInt32 = 38_u32
-  hsync_off: UInt32 = 48_u32
-  hsync_pw: UInt32 = 32_u32
-  vsync_off: UInt32 = 3_u32
-  vsync_pw: UInt32 = 6_u32
+  # 90..107: DTD #3 — 2560x1440 @ 60 Hz (QHD) or 1920x1080 if preferred is already QHD
+  if w == 2560_u32 && h == 1440_u32
+    write_edid_dtd!(mut edid, 90_u64, 1920_u32, 1080_u32)
+  else
+    write_edid_dtd!(mut edid, 90_u64, 2560_u32, 1440_u32)
+  end
 
-  htotal = w.to_u64 + hblank.to_u64
-  vtotal = h.to_u64 + vblank.to_u64
-  pclk_raw = (htotal * vtotal * 60_u64) / 10000_u64
-  pclk_10khz = if pclk_raw < 1_u64 then 1_u64 elsif pclk_raw > 65535_u64 then 65535_u64 else pclk_raw end
-
-  edid[54] = (pclk_10khz & 0xFF_u64).to_u8
-  edid[55] = ((pclk_10khz >> 8_u64) & 0xFF_u64).to_u8
-  edid[56] = (w & 0xFF_u32).to_u8
-  edid[57] = (hblank & 0xFF_u32).to_u8
-  edid[58] = ((((w >> 8_u32) & 0x0F_u32) << 4_u32) | ((hblank >> 8_u32) & 0x0F_u32)).to_u8
-  edid[59] = (h & 0xFF_u32).to_u8
-  edid[60] = (vblank & 0xFF_u32).to_u8
-  edid[61] = ((((h >> 8_u32) & 0x0F_u32) << 4_u32) | ((vblank >> 8_u32) & 0x0F_u32)).to_u8
-  edid[62] = (hsync_off & 0xFF_u32).to_u8
-  edid[63] = (hsync_pw & 0xFF_u32).to_u8
-  edid[64] = (((vsync_off & 0x0F_u32) << 4_u32) | (vsync_pw & 0x0F_u32)).to_u8
-  b65_hi = (((hsync_off >> 8_u32) & 0x03_u32) << 6_u32) | (((hsync_pw >> 8_u32) & 0x03_u32) << 4_u32)
-  b65_lo = (((vsync_off >> 4_u32) & 0x03_u32) << 2_u32) | ((vsync_pw >> 4_u32) & 0x03_u32)
-  edid[65] = (b65_hi | b65_lo).to_u8
-
-  h_mm = (w * 26_u32) / 100_u32
-  v_mm = (h * 26_u32) / 100_u32
-  h_mm = if h_mm > 4095_u32 then 4095_u32 else h_mm end
-  v_mm = if v_mm > 4095_u32 then 4095_u32 else v_mm end
-  edid[66] = (h_mm & 0xFF_u32).to_u8
-  edid[67] = (v_mm & 0xFF_u32).to_u8
-  edid[68] = ((((h_mm >> 8_u32) & 0x0F_u32) << 4_u32) | ((v_mm >> 8_u32) & 0x0F_u32)).to_u8
-  edid[69] = 0_u8
-  edid[70] = 0_u8
-  edid[71] = 0x1E_u8 # Digital separate sync, +H +V
-
-  # 72..89: Monitor Range Limits Descriptor (50-75 Hz V, 30-160 kHz H, max 600 MHz)
-  edid[75] = 0xFD_u8
-  edid[77] = 50_u8
-  edid[78] = 75_u8
-  edid[79] = 30_u8
-  edid[80] = 160_u8
-  edid[81] = 60_u8
-  edid[83] = 0x0A_u8
-  mi = 84_u64
-  while mi < 90_u64
+  # 108..125: Monitor Range Limits Descriptor (50-75 Hz V, 30-160 kHz H, max 600 MHz)
+  edid[111] = 0xFD_u8
+  edid[113] = 50_u8
+  edid[114] = 75_u8
+  edid[115] = 30_u8
+  edid[116] = 160_u8
+  edid[117] = 60_u8
+  edid[119] = 0x0A_u8
+  mi = 120_u64
+  while mi < 126_u64
     edid[mi] = 0x20_u8
     mi += 1_u64
   end
-
-  # 90..107: Monitor Name Descriptor ("Hyperion\n")
-  edid[93] = 0xFC_u8
-  name = "Hyperion\n".as_bytes
-  ni = 0_u64
-  while ni < name.size && ni < 13_u64
-    edid[95_u64 + ni] = name[ni]
-    ni += 1_u64
-  end
-
-  # 108..125: Dummy descriptor (tag 0x10)
-  edid[111] = 0x10_u8
 
   # 126: Extension block count = 0
   edid[126] = 0_u8

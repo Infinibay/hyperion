@@ -98,7 +98,7 @@ describe "VirtioMemSpan, Split VirtQueue, and VirtioTransport" do
         data = chain.read_all(span)
         expect(h.arr_to_str(data)).to_eq("INDIRECT-CHAIN")
         expect(chain.write_all(span, data)).to_eq(14_u32)
-        expect(h.arr_to_str(mem.read_bytes(dst_gpa, 14_u64).unwrap)).to_eq("INDIRECT-CHAIN")
+        expect(h.arr_to_str(mem.read_bytes(dst_gpa, 14_u64).unwrap_or(Array[UInt8].new))).to_eq("INDIRECT-CHAIN")
       when None
         _ = expect(false).to_be_true
     end
@@ -152,7 +152,7 @@ describe "VirtioBlk" do
     h.vq_publish_avail!(mut mem, ag, 0_u16, 0_u16, 1_u16)
     expect(blk.process_queue!(span)).to_eq(1_u32)
     expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
-    expect(h.arr_to_str(mem.read_bytes(b0, 16_u64).unwrap)).to_eq("spec-vblk-serial")
+    expect(h.arr_to_str(mem.read_bytes(b0, 16_u64).unwrap_or(Array[UInt8].new))).to_eq("spec-vblk-serial")
 
     # 2) FLUSH succeeds
     h.ok_unit!(mem.write_u32!(hg, virtio.VIRTIO_BLK_T_FLUSH))
@@ -225,7 +225,7 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
     h.vq_write_desc!(mut mem, rx_d, 0_u16, rx_b, 256_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
     h.vq_publish_avail!(mut mem, rx_a, 0_u16, 0_u16, 1_u16)
     expect(net.inject_rx_frame!(span, h.str_to_arr("ETH-FRAME-PAYLOAD"), 0_u16)).to_be_true
-    expect(h.arr_to_str(mem.read_bytes(rx_b + virtio.VIRTIO_NET_HDR_SIZE, 17_u64).unwrap)).to_eq("ETH-FRAME-PAYLOAD")
+    expect(h.arr_to_str(mem.read_bytes(rx_b + virtio.VIRTIO_NET_HDR_SIZE, 17_u64).unwrap_or(Array[UInt8].new))).to_eq("ETH-FRAME-PAYLOAD")
 
     # TX frame drained cleanly
     h.ok_unit!(mem.zero_range!(tx_b, 32_u64))
@@ -269,7 +269,7 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
     h.vq_write_desc!(mut mem, crx_d, 0_u16, crx_b, 64_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
     h.vq_publish_avail!(mut mem, crx_a, 0_u16, 0_u16, 1_u16)
     expect(ch.flush_ctrl_rx!(span)).to_eq(1_u32)
-    expect(mem.read_u16(crx_b + 4_u64).unwrap.to_u64).to_eq(virtio.VIRTIO_CONSOLE_PORT_ADD.to_u64)
+    expect(mem.read_u16(crx_b + 4_u64).unwrap_or(0_u16).to_u64).to_eq(virtio.VIRTIO_CONSOLE_PORT_ADD.to_u64)
 
     # Live host AF_UNIX socket bridge on port 0
     spath = "/tmp/hyperion_spec_vchan.sock"
@@ -287,7 +287,7 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
     h.vq_publish_avail!(mut mem, rx0_a, 0_u16, 0_u16, 1_u16)
     expect(kvm_abi.fd_write_all(cfd, "FROM-HOST-SOCK".as_bytes)).to_eq(0_i32)
     _ = ch.poll_host_sockets!(span)
-    expect(h.arr_to_str(mem.read_bytes(rx0_b, 14_u64).unwrap)).to_eq("FROM-HOST-SOCK")
+    expect(h.arr_to_str(mem.read_bytes(rx0_b, 14_u64).unwrap_or(Array[UInt8].new))).to_eq("FROM-HOST-SOCK")
 
     _ = kvm_abi.close_fd(cfd)
     ch.close!
@@ -348,7 +348,7 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
     expect(gpu.process_controlq!(span)).to_eq(1_u32)
     expect(mem.read_u32(grsp)).to_be_ok_eq(virtio.VIRTIO_GPU_RESP_OK_EDID)
     expect(mem.read_u32(grsp + 24_u64)).to_be_ok_eq(128_u32)
-    edid_bytes = mem.read_bytes(grsp + 32_u64, 128_u64).unwrap
+    edid_bytes = mem.read_bytes(grsp + 32_u64, 128_u64).unwrap_or(Array[UInt8].new)
     expect(fb_shm.verify_edid_checksum?(edid_bytes)).to_be_true
 
     # Unknown GPU command returns ERR_UNSPEC

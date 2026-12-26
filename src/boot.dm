@@ -488,7 +488,7 @@ pub def load_linux_bzimage!(
       if gpa_opt.none?
         return Err("initrd (#{initrd_size} bytes) does not fit safely above kernel init_size (min=#{min_safe}, low_ram=#{mem.low_ram_size})")
       end
-      initrd_gpa = gpa_opt.unwrap
+      initrd_gpa = gpa_opt
       _ = try mem.load_file_slice_at!(initrd_gpa, initrd_path, 0_u64, initrd_size)
     end
   end
@@ -541,7 +541,7 @@ pub def load_linux_from_iso!(
     if gpa_opt.none?
       return Err("ISO initrd (#{initrd_size} bytes) does not fit safely above kernel init_size (min=#{min_safe}, low_ram=#{mem.low_ram_size})")
     end
-    initrd_gpa = gpa_opt.unwrap
+    initrd_gpa = gpa_opt
     _ = try iso.stream_entry_to_guest_mem!(bf.initrd, mut mem, initrd_gpa)
   end
 

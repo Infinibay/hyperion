@@ -396,7 +396,7 @@ pub def rsp_decode_command(payload: StrView) -> GdbCommand
         a_opt = parse_hex_u64(rest.slice_bytes(0, comma))
         l_opt = parse_hex_u64(rest.slice_bytes(comma + 1, rest.byte_len))
         if a_opt.some? && l_opt.some?
-          return GdbCommand::ReadMemory(a_opt.unwrap, l_opt.unwrap)
+          return GdbCommand::ReadMemory(a_opt, l_opt)
         end
       when None then nil
     end
@@ -410,9 +410,9 @@ pub def rsp_decode_command(payload: StrView) -> GdbCommand
             a_opt = parse_hex_u64(tail.slice_bytes(0, c2))
             if a_opt.some?
               if op == 90_u8
-                return GdbCommand::SetBreakpoint(a_opt.unwrap)
+                return GdbCommand::SetBreakpoint(a_opt)
               else
-                return GdbCommand::RemoveBreakpoint(a_opt.unwrap)
+                return GdbCommand::RemoveBreakpoint(a_opt)
               end
             end
           when None then nil

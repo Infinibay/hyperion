@@ -208,7 +208,7 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
   elsif op == "vm.balloon"
     tb_opt = json.get_i64(raw, "target_bytes")
     target_mib = if tb_opt.some?
-      tb = tb_opt.unwrap
+      tb = tb_opt
       if tb < 0
         return Err("vm.balloon target_bytes must be non-negative")
       end
@@ -263,13 +263,13 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
     abs_y_opt = json.get_i64(raw, "abs_y")
     has_abs = abs_x_opt.some? || abs_y_opt.some?
     abs_x = if abs_x_opt.some?
-      ax_v = abs_x_opt.unwrap
+      ax_v = abs_x_opt
       if ax_v < 0 then 0_u32 elsif ax_v > 32767 then 32767_u32 else ax_v.to_u32 end
     else
       0_u32
     end
     abs_y = if abs_y_opt.some?
-      ay_v = abs_y_opt.unwrap
+      ay_v = abs_y_opt
       if ay_v < 0 then 0_u32 elsif ay_v > 32767 then 32767_u32 else ay_v.to_u32 end
     else
       0_u32
@@ -1626,15 +1626,15 @@ impl VmSpec
 
     ram_mb_opt = json.get_i64(raw, "ramMB")
     ram_gb_opt = json.get_i64(raw, "ramGB")
-    ram_mb_val: UInt64 = if ram_mb_opt.some? && ram_mb_opt.unwrap > 0
-      ram_mb_opt.unwrap.to_u64
-    elsif ram_gb_opt.some? && ram_gb_opt.unwrap > 0
-      ram_gb_opt.unwrap.to_u64 * 1024_u64
+    ram_mb_val: UInt64 = if ram_mb_opt.some? && ram_mb_opt > 0
+      ram_mb_opt.to_u64
+    elsif ram_gb_opt.some? && ram_gb_opt > 0
+      ram_gb_opt.to_u64 * 1024_u64
     else
       1024_u64
     end
-    ram_gb_val: UInt64 = if ram_gb_opt.some? && ram_gb_opt.unwrap > 0
-      ram_gb_opt.unwrap.to_u64
+    ram_gb_val: UInt64 = if ram_gb_opt.some? && ram_gb_opt > 0
+      ram_gb_opt.to_u64
     else
       (ram_mb_val + 1023_u64) / 1024_u64
     end

@@ -373,13 +373,13 @@ impl VirtioMemSpan
     if has_low?
       off_opt = vq_gpa_to_offset(gpa, len, @gpa_base, @size)
       if off_opt.some?
-        return Some(kvm_abi.ptr_offset(@base, off_opt.unwrap))
+        return Some(kvm_abi.ptr_offset(@base, off_opt))
       end
     end
     if has_high?
       hoff_opt = vq_gpa_to_offset(gpa, len, @high_gpa, @high_size)
       if hoff_opt.some?
-        return Some(kvm_abi.ptr_offset(@high_ptr, hoff_opt.unwrap))
+        return Some(kvm_abi.ptr_offset(@high_ptr, hoff_opt))
       end
     end
     nil
@@ -614,7 +614,7 @@ impl VirtqChain
       if !d.is_write? && d.len > 0_u32
         chunk_opt = mem.read_bytes(d.addr, d.len.to_u64)
         if chunk_opt.some?
-          chunk = chunk_opt.unwrap
+          chunk = chunk_opt
           j = 0_u64
           while j < chunk.size
             out.push!(chunk[j])
@@ -1212,7 +1212,7 @@ impl VirtioBlk
           if disk_off_opt.none?
             status = VIRTIO_BLK_S_IOERR
           else
-            disk_off = disk_off_opt.unwrap
+            disk_off = disk_off_opt
             data_written = 0_u32
             i = 1_u64
             while i < last_data_idx
@@ -1232,7 +1232,7 @@ impl VirtioBlk
                   status = VIRTIO_BLK_S_IOERR
                   break
                 end
-                if !@image.pread_into_ptr!(disk_off, hp_opt.unwrap, n)
+                if !@image.pread_into_ptr!(disk_off, hp_opt, n)
                   status = VIRTIO_BLK_S_IOERR
                   break
                 end
@@ -1254,7 +1254,7 @@ impl VirtioBlk
             if disk_off_opt.none?
               status = VIRTIO_BLK_S_IOERR
             else
-              disk_off = disk_off_opt.unwrap
+              disk_off = disk_off_opt
               i = 1_u64
               while i < last_data_idx
                 d = chain.descs[i]
@@ -1273,7 +1273,7 @@ impl VirtioBlk
                     status = VIRTIO_BLK_S_IOERR
                     break
                   end
-                  if !@image.pwrite_from_ptr!(disk_off, hp_opt.unwrap, n)
+                  if !@image.pwrite_from_ptr!(disk_off, hp_opt, n)
                     status = VIRTIO_BLK_S_IOERR
                     break
                   end
@@ -1329,7 +1329,7 @@ impl VirtioBlk
                   status = VIRTIO_BLK_S_IOERR
                   break
                 end
-                seg_off = off_opt.unwrap
+                seg_off = off_opt
                 if byte_len > @capacity_bytes - seg_off
                   status = VIRTIO_BLK_S_IOERR
                   break
@@ -1633,7 +1633,7 @@ impl VirtioNet
     while total_cap < total_len
       next_opt = @transport.queues[rx_q].pop_avail!(mem)
       break if next_opt.none?
-      nc = next_opt.unwrap
+      nc = next_opt
       total_cap += nc.writable_len
       chains.push!(take nc)
     end
@@ -1756,7 +1756,7 @@ impl VirtioNet
     while total_cap < total_len
       next_opt = @transport.queues[rx_q].pop_avail!(mem)
       break if next_opt.none?
-      nc = next_opt.unwrap
+      nc = next_opt
       total_cap += nc.writable_len
       chains.push!(take nc)
     end
@@ -2560,12 +2560,12 @@ impl VirtioRng
         if d.is_write? && d.len > 0_u32
           hp_opt = mem.host_ptr(d.addr, d.len.to_u64)
           if hp_opt.some?
-            got = @urandom.read_raw!(hp_opt.unwrap, d.len.to_int)
-            if got.ok?
-              n = got.unwrap
-              if n > 0
-                total_written += n.to_u32
-              end
+            match @urandom.read_raw!(hp_opt, d.len.to_int)
+              when Ok(n)
+                if n > 0
+                  total_written += n.to_u32
+                end
+              when Err(_) then nil
             end
           end
         end
@@ -3113,7 +3113,7 @@ impl VirtioBalloon
         gpa = pfn * 4096_u64
         hp_opt = mem.host_ptr(gpa, 4096_u64)
         if hp_opt.some?
-          rc = kvm_abi.madvise_dontneed(hp_opt.unwrap, 0_u64, 4096_u64)
+          rc = kvm_abi.madvise_dontneed(hp_opt, 0_u64, 4096_u64)
           if rc == 0_i32
             reclaimed += 1_u64
           end

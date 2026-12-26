@@ -969,6 +969,7 @@ def run_io_reactor!(
     Clock.sleep_ms(2)
     drain_tries += 1_u64
   end
+  stop_box[0].store!(1)
   0_i32
 end
 
@@ -1039,7 +1040,6 @@ def run_vcpu_tree!(
       task_scope do |sv|
         tv = sv.spawn { vsock_irq_worker_loop!(vm_box, mtx_box, stop_box, rx_cfd, tx_cfd, stop_efd) }
         rc_v = run_io_reactor!(vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids)
-        stop_box[0].store!(1)
         if stop_efd >= 0_i32
           _ = kvm_abi.eventfd_signal(stop_efd)
         end

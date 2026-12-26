@@ -416,7 +416,7 @@ impl XhciController
     while @cmd_ring.pending > 0_u64
       trb_opt = @cmd_ring.pop!
       break if trb_opt.none?
-      trb = trb_opt.unwrap
+      trb = trb_opt
       tt = trb.trb_type
       sid = trb.slot_id
       if tt == TRB_TYPE_ENABLE_SLOT

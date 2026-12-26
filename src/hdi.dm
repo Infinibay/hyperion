@@ -1077,7 +1077,17 @@ impl HdiImage
       _ = kvm_abi.close_fd(meta_fd)
       return Err("HDI superblock corrupted in both Slot A and Slot B (fail-closed)")
     end
-    sb = if chosen == 1_u64 then pa.unwrap else pb.unwrap end
+    sb = if chosen == 1_u64
+      match pa
+        when Some(v) then v
+        when None    then return Err("HDI: invalid superblock A")
+      end
+    else
+      match pb
+        when Some(v) then v
+        when None    then return Err("HDI: invalid superblock B")
+      end
+    end
 
     dpath = data_path_for(meta_path)
     data_fd = if read_only then kvm_abi.open_ro(dpath) else kvm_abi.open_existing_rw(dpath) end
@@ -1666,7 +1676,27 @@ impl HdiImage
       )
     end
 
-    sb = if chosen == 1_u64 then pa.unwrap else pb.unwrap end
+    sb = if chosen == 1_u64
+      match pa
+        when Some(v) then v
+        when None
+          return HdiCheckReport.new(
+            ok: false, slot_a_valid: false, slot_b_valid: pb.some?,
+            active_slot: 0_u64, generation: 0_u64, data_file_present: data_ok,
+            logical_size: 0_u64, allocated_bytes: 0_u64, dirty_blocks: 0_u64
+          )
+      end
+    else
+      match pb
+        when Some(v) then v
+        when None
+          return HdiCheckReport.new(
+            ok: false, slot_a_valid: pa.some?, slot_b_valid: false,
+            active_slot: 0_u64, generation: 0_u64, data_file_present: data_ok,
+            logical_size: 0_u64, allocated_bytes: 0_u64, dirty_blocks: 0_u64
+          )
+      end
+    end
     dfd = kvm_abi.open_ro(dpath)
     alloc = if dfd >= 0_i32 then linux_allocated_bytes(dfd) else 0_u64 end
     if dfd >= 0_i32 then _ = kvm_abi.close_fd(dfd) end

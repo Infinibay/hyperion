@@ -1524,10 +1524,10 @@ impl VirtualMachine
   pub def virtio_mem_span -> virtio.VirtioMemSpan
     low_opt = @mem.slot_at(0_u64)
     return virtio.VirtioMemSpan.empty if low_opt.none?
-    low = low_opt.unwrap
+    low = low_opt
     high_opt = @mem.slot_at(1_u64)
     if high_opt.some?
-      hi = high_opt.unwrap
+      hi = high_opt
       if hi.ram?
         return virtio.VirtioMemSpan.from_dual(low.host_ptr, low.gpa, low.size, hi.host_ptr, hi.gpa, hi.size)
       end
@@ -1804,7 +1804,7 @@ impl VirtualMachine
               sid = @shm_slot_ids[hi]
               s_opt = @mem.slot_by_id(sid)
               if s_opt.some?
-                slot = s_opt.unwrap
+                slot = s_opt
                 en = ch.mem_enabled && ch.new_base != 0_u64
                 if hi < @shm_memslot_active.size && @shm_memslot_active[hi]
                   _ = @vm.set_user_memory_region!(sid, 0_u32, 0_u64, 0_u64, slot.userspace_addr)
@@ -1838,7 +1838,7 @@ impl VirtualMachine
         if ch.bar_index == 0_u8
           s_opt = @mem.slot_by_id(@vram_slot_id)
           if s_opt.some?
-            slot = s_opt.unwrap
+            slot = s_opt
             en = ch.mem_enabled && ch.new_base != 0_u64
             if @vram_memslot_active
               _ = @vm.set_user_memory_region!(@vram_slot_id, 0_u32, 0_u64, 0_u64, slot.userspace_addr)
@@ -1980,7 +1980,7 @@ impl VirtualMachine
   pub def handle_io_in!(port: UInt16, size: UInt8) -> UInt32
     reg_opt = @device_bus.lookup_pio(port)
     if reg_opt.some?
-      reg = reg_opt.unwrap
+      reg = reg_opt
       if reg.kind == DEV_KIND_SERIAL
         return @serial.io_read!(port - COM1_BASE_PORT).to_u32
       elsif reg.kind == DEV_KIND_CMOS_RTC
@@ -2021,7 +2021,7 @@ impl VirtualMachine
     b = (val & 0xFF_u32).to_u8
     reg_opt = @device_bus.lookup_pio(port)
     return if reg_opt.none?
-    reg = reg_opt.unwrap
+    reg = reg_opt
     if reg.kind == DEV_KIND_SERIAL
       if port == COM1_BASE_PORT
         @boot_ring.write_byte!(b)
@@ -2081,7 +2081,7 @@ impl VirtualMachine
       @debug.record_unmapped!(false, addr, len.to_u64)
       return 0_u64
     end
-    reg = reg_opt.unwrap
+    reg = reg_opt
     if reg.kind == DEV_KIND_PCI_ECAM
       v = @pci_bus.ecam_read(addr, len)
       @debug.record_mmio_read!("pci-ecam", addr - reg.base_gpa, v)
@@ -2209,7 +2209,7 @@ impl VirtualMachine
       if @pci_bus.device_msix_can_deliver?(0_u8, pci_slot, pci_fn) && !@virtio_slots[sidx].msix_table.vector_masked?(vector)
         ent_opt = @virtio_slots[sidx].msix_table.entry_at(vector)
         if ent_opt.some?
-          ent = ent_opt.unwrap
+          ent = ent_opt
           if ent.configured?
             _ = @vm.signal_msi(ent.addr_lo, ent.addr_hi, ent.data)
             @virtio_slots[sidx].msix_table.clear_pending!(vector)
@@ -2326,7 +2326,7 @@ impl VirtualMachine
       end
       return
     end
-    reg = reg_opt.unwrap
+    reg = reg_opt
     if reg.kind == DEV_KIND_PCI_ECAM
       @pci_bus.ecam_write!(addr, len, val)
       apply_pci_bar_changes!
