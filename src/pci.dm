@@ -1246,7 +1246,10 @@ impl IvshmemPci
     d.add_bar!(PciBar.mmio32_exact(0_u8, @ctrl_gpa, IVSHMEM_BAR0_SIZE, false))
     # BAR2+BAR3 (0x18..0x1C): 64-bit prefetchable MMIO SHM window (flags 0x0C)
     d.add_bar!(PciBar.mmio64(2_u8, @shm_gpa, @shm_size, true))
-    _ = d.add_pcie_cap!(0_u8)
+    # Do NOT add a PCIe Endpoint cap (type 0x0) on Root Bus 0: matches QEMU ivshmem-plain
+    # and all working VirtIO devices, and avoids Windows pci.sys failing IRP_MN_START_DEVICE
+    # with STATUS_DEVICE_ENUMERATION_ERROR (0xC0000366) due to an orphan PCIe Endpoint with
+    # zero Link/Device Capabilities.
     d
   end
 
@@ -1680,7 +1683,9 @@ impl PciBus
     end
 
     if desc.pcie_cap
-      _ = cfg.add_pcie_cap!(0_u8)
+      # Root Complex Integrated Endpoint (0x09) on Bus 0; PCIe Endpoint (0x00) behind a Root Port.
+      pcie_type = if desc.bus == 0_u8 then 0x09_u8 else 0x00_u8 end
+      _ = cfg.add_pcie_cap!(pcie_type)
     end
     if desc.msix_vectors > 0_u16
       _ = cfg.add_msix_cap!(desc.msix_vectors, desc.msix_bar, desc.msix_table_off, desc.msix_bar, desc.msix_pba_off)

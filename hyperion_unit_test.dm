@@ -109,7 +109,13 @@ def test_kvm_abi
   sample_addr = 0x0000_7FFF_1234_5000_u64
   p = kvm_abi.u64_to_ptr(sample_addr)
   test.eq!(kvm_abi.ptr_to_u64(p), sample_addr)
-  puts("  [ok] kvm_abi (ioc_encode, utc_now, ptr_to_u64/u64_to_ptr)")
+
+  # Monotonic clock must return real non-zero advancing nanoseconds (guards firewall TokenBucketShaper refill)
+  t0 = kvm_abi.clock_monotonic_ns
+  t1 = kvm_abi.clock_monotonic_ns
+  test.true!(t0 > 0_u64, "clock_monotonic_ns non-zero")
+  test.true!(t1 >= t0, "clock_monotonic_ns monotonic")
+  puts("  [ok] kvm_abi (ioc_encode, utc_now, clock_monotonic_ns, ptr_to_u64/u64_to_ptr)")
 end
 
 # ============================================================================

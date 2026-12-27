@@ -1810,6 +1810,12 @@ pub struct UtcDateTime
   sec: Int32
 end
 
+# Monotonic host clock in nanoseconds (used by virtio-net firewall, conntrack, and QoS token buckets).
+pub def clock_monotonic_ns -> UInt64
+  ns = Clock.monotonic_ns
+  if ns > 0 then ns.to_u64 else 0_u64 end
+end
+
 # Pure-Demantoid Howard Hinnant civil-from-days UTC calendar conversion (zero libc tm struct!)
 pub def utc_now -> UtcDateTime
   epoch = trusted(reason: "POSIX time(NULL) returns current UTC epoch seconds") do
