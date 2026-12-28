@@ -11,6 +11,7 @@ a.out
 
 # Demantoid / Lean verification caches
 .dm/
+.dm-cache/
 .lean/
 *.olean
 
