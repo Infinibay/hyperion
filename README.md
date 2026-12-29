@@ -1,10 +1,35 @@
+<p align="center">
+  <a href="https://www.infinibay.net">
+    <img src="./docs/assets/banner.png" alt="Hyperion — Pure-Demantoid Linux KVM Virtual Machine Monitor" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Infinibay/hyperion/releases"><img src="https://img.shields.io/badge/Release-v0.1.2-10b981?style=flat-square" alt="Release v0.1.2" /></a>
+  <img src="https://img.shields.io/badge/Language-100%25%20Demantoid-06b6d4?style=flat-square" alt="100% Demantoid" />
+  <img src="https://img.shields.io/badge/dm%20verify-181%2F181%20Theorems-10b981?style=flat-square" alt="181 Verified Theorems" />
+  <img src="https://img.shields.io/badge/Modules%20Tested-52%2F52%20(100%25)-6366f1?style=flat-square" alt="52/52 Modules Tested" />
+  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.1.8-0284c7?style=flat-square" alt="Part of Infinibay" /></a>
+  <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-334155?style=flat-square" alt="License AGPL-3.0" />
+</p>
+
 # Hyperion — 100% Pure Demantoid Linux KVM Virtualization Library & VMM
 
-> **100% Pure Demantoid (`.dm` files only) · ZERO Custom C Files · Standalone Generic Linux KVM VMM · Formally Verified Contracts (`dm verify`) · Full RSpec BDD Test Suite (`dm test`)**
+> **100% Pure Demantoid (`.dm` files only) · ZERO Custom C Files · Standalone Generic Linux KVM VMM · Formally Verified Contracts (`dm verify`) · Full 52-Module Test Suite (`dm run`)**
 
-Hyperion is a standalone, general-purpose Linux KVM virtualization library and Virtual Machine Monitor (VMM) written 100% in **Demantoid** — with zero custom C source files, zero QEMU/libvirt runtime dependencies, and hundreds of formally verified contracts (`verified total def`) proved by the native pure-Rust Demantoid verifier.
+Hyperion is a standalone, general-purpose Linux KVM virtualization library and Virtual Machine Monitor (VMM) written 100% in **Demantoid** — with zero custom C source files, zero QEMU/libvirt runtime dependencies, and **181 formally verified contracts** (`verified total def`) proved by the native pure-Rust Demantoid verifier.
 
 It boots unmodified UEFI & direct-kernel operating systems (Linux, Windows 11 with Secure Boot + TPM 2.0 + Hyper-V enlightenments, confidential SEV-SNP/TDX workloads, and multi-architecture ARM64/RISC-V guests) via composable hardware configuration or generic JSON specs (`hyperion run --spec <spec.json>`), controlled over a multi-client NDJSON Unix domain socket protocol (`hyperionctl/1.0` & transactional `HyperionCtl v2`).
+
+```mermaid
+flowchart LR
+  CTL["HyperionCtl v1/v2<br/>(AF_UNIX NDJSON)"] --> VMM["VirtualMachine Engine<br/>(x86-64 Q35 · ARM64 · RISC-V)"]
+  VMM --> KVM["Linux /dev/kvm<br/>vCPUs · Hyper-V · SEV-SNP/TDX"]
+  VMM --> STO["Storage Plane<br/>HDI v1 · QCOW2 · NVMe · io_uring"]
+  VMM --> GPU["Display & vGPU<br/>HFB0 · VirtIO-GPU · Helios IVSHMEM"]
+  VMM --> BUS["Guest Fabric<br/>HyperBus · vhost-vsock · TPM 2.0"]
+  VMM --> SEC["Isolation<br/>Device-Driven seccomp-bpf · Landlock"]
+```
 
 ---
 
