@@ -131,7 +131,7 @@ describe "pci" do
       msix.mmio_write!(v3 + 8_u64, 4_u32, 0x45_u64)
       msix.mmio_write!(v3 + 12_u64, 4_u32, 0_u64)
       expect(msix.vector_masked?(3_u16)).to_be_false
-      expect(msix.entry_at(3_u16).unwrap.configured?).to_be_true
+      expect(some!(msix.entry_at(3_u16)).configured?).to_be_true
       expect(msix.mmio_read(v3, 4_u32)).to_eq(0xFEE0_0000_u64)
 
       msix.set_pending!(3_u16)

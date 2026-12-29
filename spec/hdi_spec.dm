@@ -80,7 +80,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       p = "/tmp/hyperion_hdi_crash_test.hdi"
       cleanup_hdi(p)
 
-      mut img = hdi.HdiImage.create(p, 4_194_304_u64).unwrap
+      mut img = ok!(hdi.HdiImage.create(p, 4_194_304_u64))
       pat = make_pattern(4096_u64, 0x5A_u8)
       expect(img.pwrite_from_ptr!(0_u64, pat.as_ptr, pat.size)).to_be_true
       expect(img.commit_superblock!).to_be_true # gen 2 -> Slot A
@@ -105,7 +105,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       expect(rep1.active_slot).to_eq(1_u64)
       expect(rep1.generation).to_eq(2_u64)
 
-      mut rec = hdi.HdiImage.open(p, false).unwrap
+      mut rec = ok!(hdi.HdiImage.open(p, false))
       mut rd = Array[UInt8].new
       rd.resize!(4096_u64)
       expect(rec.pread_into_ptr!(0_u64, rd.as_mut_ptr, 4096_u64)).to_be_true
@@ -134,13 +134,13 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       cleanup_hdi(base_p)
       cleanup_hdi(snap_p)
 
-      mut live = hdi.HdiImage.create(base_p, 8_388_608_u64).unwrap
+      mut live = ok!(hdi.HdiImage.create(base_p, 8_388_608_u64))
       secret_data = make_pattern(131_072_u64, 0x33_u8)
       expect(live.pwrite_from_ptr!(1_048_576_u64, secret_data.as_ptr, secret_data.size)).to_be_true
       expect(live.flush!).to_be_true
 
       # Instant O(1) FICLONE micro-snapshot
-      snap_entry = live.snapshot_to!("before-rm", snap_p).unwrap
+      snap_entry = ok!(live.snapshot_to!("before-rm", snap_p))
       expect(snap_entry.id).to_eq(1_u32)
 
       # Simulate accidental deletion / overwrite on live VM disk
@@ -152,7 +152,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       live.close!
 
       # Open the FICLONE snapshot -> Tier 1, untouched original bytes recovered!
-      mut snap = hdi.HdiImage.open(snap_p, true).unwrap
+      mut snap = ok!(hdi.HdiImage.open(snap_p, true))
       expect(snap.tier_mode).to_eq(hdi.HDI_TIER_REFLINK)
       mut rescued = Array[UInt8].new
       rescued.resize!(131_072_u64)
@@ -174,7 +174,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       cleanup_hdi(base_p)
       cleanup_hdi(child_p)
 
-      mut base = hdi.HdiImage.create(base_p, 2_097_152_u64).unwrap
+      mut base = ok!(hdi.HdiImage.create(base_p, 2_097_152_u64))
       bpat = make_pattern(65_536_u64, 0x11_u8)
       expect(base.pwrite_from_ptr!(0_u64, bpat.as_ptr, bpat.size)).to_be_true
       expect(base.pwrite_from_ptr!(65_536_u64, bpat.as_ptr, bpat.size)).to_be_true
@@ -182,7 +182,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       base.close!
 
       # Create child on tmpfs -> FICLONE fails with EOPNOTSUPP -> auto-selects Tier 2!
-      mut child = hdi.HdiImage.create(child_p, 2_097_152_u64, base_p).unwrap
+      mut child = ok!(hdi.HdiImage.create(child_p, 2_097_152_u64, base_p))
       expect(child.tier_mode).to_eq(hdi.HDI_TIER_EXTENT_DELTA)
 
       # Partial 4 KiB write at offset 4096 inside block 0 -> must preserve bytes 0..4096 and 8192..65536 from base!
@@ -192,7 +192,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       child.close!
 
       # Reopen child and verify both base-inherited and CoW-overlaid bytes
-      mut child2 = hdi.HdiImage.open(child_p, true).unwrap
+      mut child2 = ok!(hdi.HdiImage.open(child_p, true))
       mut rd = Array[UInt8].new
       rd.resize!(131_072_u64)
       expect(child2.pread_into_ptr!(0_u64, rd.as_mut_ptr, 131_072_u64)).to_be_true
@@ -212,7 +212,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       p = "./.hdi_spec_btrfs_trim.hdi"
       cleanup_hdi(p)
 
-      mut img = hdi.HdiImage.create(p, 8_388_608_u64).unwrap
+      mut img = ok!(hdi.HdiImage.create(p, 8_388_608_u64))
       data4m = make_pattern(4_194_304_u64, 0x77_u8)
       expect(img.pwrite_from_ptr!(0_u64, data4m.as_ptr, data4m.size)).to_be_true
       expect(img.flush!).to_be_true
@@ -238,7 +238,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       expect(img.flush!).to_be_true
       img.close!
 
-      mut img2 = hdi.HdiImage.open(p, true).unwrap
+      mut img2 = ok!(hdi.HdiImage.open(p, true))
       expect(img2.cbt_dirty_block_count).to_eq(2_u64)
       dirty_exts = img2.export_cbt_dirty_extents
       expect(dirty_exts.size).to_eq(2_u64)
@@ -255,8 +255,8 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       p = "/tmp/hyperion_hdi_uring_test.hdi"
       cleanup_hdi(p)
 
-      mut img = hdi.HdiImage.create(p, 4_194_304_u64).unwrap
-      mut ring = io_uring.LiveIoUring.setup(32_u32).unwrap
+      mut img = ok!(hdi.HdiImage.create(p, 4_194_304_u64))
+      mut ring = ok!(io_uring.LiveIoUring.setup(32_u32))
 
       pat = make_pattern(65_536_u64, 0x42_u8)
       mut offs = Array[UInt64].new
@@ -266,7 +266,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
         i += 1_u64
       end
 
-      w_done = img.uring_write_batch!(mut ring, offs, pat).unwrap
+      w_done = ok!(img.uring_write_batch!(mut ring, offs, pat))
       expect(w_done).to_eq(8_u32)
       expect(img.cbt_dirty_block_count).to_eq(8_u64)
 
@@ -274,7 +274,7 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       rbuf.resize!(65_536_u64)
       mut single_off = Array[UInt64].new
       single_off.push!(7_u64 * 65_536_u64)
-      r_done = img.uring_read_batch!(mut ring, single_off, mut rbuf).unwrap
+      r_done = ok!(img.uring_read_batch!(mut ring, single_off, mut rbuf))
       expect(r_done).to_eq(1_u32)
       expect(rbuf[0]).to_eq(pat[0])
       expect(rbuf[65535]).to_eq(pat[65535])
@@ -297,10 +297,10 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       # Create via CLI dispatcher
       c_res = subs.dispatch_img_command("create", p_hdi, "hdi", 4_u64, "")
       expect(c_res.ok?).to_be_true
-      expect(c_res.unwrap.find("\"format\":\"hdi\"").some?).to_be_true
+      expect(ok!(c_res).find("\"format\":\"hdi\"").some?).to_be_true
 
       # Write via unified BlockImage (same backend used by VirtIO-Blk & AHCI!)
-      mut blk = qcow2.BlockImage.open(p_hdi, false).unwrap
+      mut blk = ok!(qcow2.BlockImage.open(p_hdi, false))
       expect(blk.is_hdi?).to_be_true
       expect(blk.format_name).to_eq("hdi")
       pat = make_pattern(8192_u64, 0xE5_u8)
@@ -313,13 +313,13 @@ describe "Hyperion Linux-Native HDI v1 Disk Format" do
       expect(subs.dispatch_img_command("resize", p_hdi, "hdi", 8_u64, "").ok?).to_be_true
       chk = subs.dispatch_img_command("check", p_hdi, "hdi", 8_u64, "")
       expect(chk.ok?).to_be_true
-      expect(chk.unwrap.find("\"ok\":true").some?).to_be_true
+      expect(ok!(chk).find("\"ok\":true").some?).to_be_true
 
       expect(subs.dispatch_img_command("convert", p_hdi, "qcow2", 8_u64, p_qcow).ok?).to_be_true
       expect(subs.dispatch_img_command("convert", p_qcow, "hdi", 8_u64, p_hdi2).ok?).to_be_true
 
       # Verify exact byte-for-byte preservation across HDI -> QCOW2 -> HDI
-      mut blk2 = qcow2.BlockImage.open(p_hdi2, true).unwrap
+      mut blk2 = ok!(qcow2.BlockImage.open(p_hdi2, true))
       expect(blk2.size_bytes).to_eq(8_388_608_u64)
       mut verify_buf = Array[UInt8].new
       verify_buf.resize!(8192_u64)

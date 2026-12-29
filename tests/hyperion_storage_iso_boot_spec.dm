@@ -171,24 +171,24 @@ describe "qcow2 BlockImage" do
     _ = kvm_abi.close_fd(fd)
 
     # Raw read-only rejects writes
-    raw_ro = qcow2.BlockImage.open(base_raw, true).unwrap
+    raw_ro = ok!(qcow2.BlockImage.open(base_raw, true))
     expect(raw_ro.format_name).to_eq("raw")
     expect(raw_ro.read_only?).to_be_true
     expect(raw_ro.pwrite_at!(0_u64, h.str_to_arr("NOPE"))).to_be_err
-    expect(h.arr_to_str(raw_ro.pread_at!(0_u64, 16_u64).unwrap)).to_eq("BASE-CLUSTER-0!!")
+    expect(h.arr_to_str(ok!(raw_ro.pread_at!(0_u64, 16_u64)))).to_eq("BASE-CLUSTER-0!!")
     raw_ro.close!
 
     # Create QCOW2 v3 overlay backed by base_raw
     h.ok_unit!(h.create_qcow2_v3_file!(overlay_qcow, 262144_u64, base_raw))
-    ov = qcow2.BlockImage.open(overlay_qcow, false).unwrap
+    ov = ok!(qcow2.BlockImage.open(overlay_qcow, false))
     expect(ov.is_qcow2?).to_be_true
     expect(ov.backing_chain_len).to_eq(2_u64)
 
     # Unallocated overlay clusters read through from backing file
-    expect(h.arr_to_str(ov.pread_at!(0_u64, 16_u64).unwrap)).to_eq("BASE-CLUSTER-0!!")
-    expect(h.arr_to_str(ov.pread_at!(65536_u64, 16_u64).unwrap)).to_eq("BASE-CLUSTER-1!!")
+    expect(h.arr_to_str(ok!(ov.pread_at!(0_u64, 16_u64)))).to_eq("BASE-CLUSTER-0!!")
+    expect(h.arr_to_str(ok!(ov.pread_at!(65536_u64, 16_u64)))).to_eq("BASE-CLUSTER-1!!")
     # Unallocated sparse region beyond written data reads as zeroes
-    z = ov.pread_at!(131072_u64, 8_u64).unwrap
+    z = ok!(ov.pread_at!(131072_u64, 8_u64))
     expect(z[0]).to_eq(0_u8)
     expect(z[7]).to_eq(0_u8)
 
@@ -198,13 +198,13 @@ describe "qcow2 BlockImage" do
     ov.close!
 
     # Reopen overlay: CoW data persisted, cluster 0 start preserved via CoW copy-up, and base_raw UNTOUCHED!
-    ov2 = qcow2.BlockImage.open(overlay_qcow, false).unwrap
-    expect(h.arr_to_str(ov2.pread_at!(65528_u64, 16_u64).unwrap)).to_eq("COW-SPAN-0123456")
-    expect(h.arr_to_str(ov2.pread_at!(0_u64, 16_u64).unwrap)).to_eq("BASE-CLUSTER-0!!")
+    ov2 = ok!(qcow2.BlockImage.open(overlay_qcow, false))
+    expect(h.arr_to_str(ok!(ov2.pread_at!(65528_u64, 16_u64)))).to_eq("COW-SPAN-0123456")
+    expect(h.arr_to_str(ok!(ov2.pread_at!(0_u64, 16_u64)))).to_eq("BASE-CLUSTER-0!!")
     ov2.close!
 
-    base_check = qcow2.BlockImage.open(base_raw, true).unwrap
-    expect(h.arr_to_str(base_check.pread_at!(65536_u64, 16_u64).unwrap)).to_eq("BASE-CLUSTER-1!!")
+    base_check = ok!(qcow2.BlockImage.open(base_raw, true))
+    expect(h.arr_to_str(ok!(base_check.pread_at!(65536_u64, 16_u64)))).to_eq("BASE-CLUSTER-1!!")
     base_check.close!
 
     # Reject nonexistent image cleanly
@@ -255,7 +255,7 @@ describe "ahci (ICH9 SATA & ATAPI CD-ROM HBA)" do
     expect(ports_info[0].inserted).to_be_true
     expect(ports_info[1].inserted).to_be_true
 
-    mem = memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false).unwrap
+    mem = ok!(memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false))
     clb0 = 0x10000_u64; fb0 = 0x11000_u64; ctba0 = 0x12000_u64
     buf_a = 0x20000_u64; buf_b = 0x21000_u64; buf_r = 0x22000_u64
     ahci_enable_port!(mut ctrl, base, 0_u64, clb0, fb0, mut mem)
@@ -274,8 +274,8 @@ describe "ahci (ICH9 SATA & ATAPI CD-ROM HBA)" do
     ahci_issue_ata!(mut ctrl, base, 0_u64, clb0, ctba0, ahci.ATA_CMD_FLUSH_CACHE_EXT, 0_u64, 0_u16, false, 0_u64, 0_u32, 0_u64, 0_u32, mut mem)
     h.ok_unit!(mem.zero_range!(buf_r, 1024_u64))
     ahci_issue_ata!(mut ctrl, base, 0_u64, clb0, ctba0, ahci.ATA_CMD_READ_DMA_EXT, 4_u64, 2_u16, false, buf_r, 1024_u32, 0_u64, 0_u32, mut mem)
-    expect(h.arr_to_str(mem.read_bytes(buf_r, 16_u64).unwrap)).to_eq("SECTOR-4-PART-A!")
-    expect(h.arr_to_str(mem.read_bytes(buf_r + 512_u64, 16_u64).unwrap)).to_eq("SECTOR-5-PART-B!")
+    expect(h.arr_to_str(ok!(mem.read_bytes(buf_r, 16_u64)))).to_eq("SECTOR-4-PART-A!")
+    expect(h.arr_to_str(ok!(mem.read_bytes(buf_r + 512_u64, 16_u64)))).to_eq("SECTOR-5-PART-B!")
 
     # 4) ATAPI CD-ROM on Port 1: INQUIRY, READ CAPACITY(10), READ(10) LBA 20 (README.TXT)
     clb1 = 0x30000_u64; fb1 = 0x31000_u64; ctba1 = 0x32000_u64; atapi_buf = 0x40000_u64
@@ -285,12 +285,12 @@ describe "ahci (ICH9 SATA & ATAPI CD-ROM HBA)" do
     cdb_inq[0] = ahci.SCSI_CMD_INQUIRY
     cdb_inq[4] = 36_u8
     ahci_issue_atapi!(mut ctrl, base, 1_u64, clb1, ctba1, cdb_inq, atapi_buf, 36_u32, mut mem)
-    expect(mem.read_u8(atapi_buf).unwrap & 0x1F_u8).to_eq(0x05_u8) # CD/DVD peripheral device type 5
+    expect(ok!(mem.read_u8(atapi_buf)) & 0x1F_u8).to_eq(0x05_u8) # CD/DVD peripheral device type 5
 
     cdb_cap = Array[UInt8].new; cdb_cap.resize!(12_u64)
     cdb_cap[0] = ahci.SCSI_CMD_READ_CAPACITY_10
     ahci_issue_atapi!(mut ctrl, base, 1_u64, clb1, ctba1, cdb_cap, atapi_buf, 8_u32, mut mem)
-    cap_bytes = mem.read_bytes(atapi_buf, 8_u64).unwrap
+    cap_bytes = ok!(mem.read_bytes(atapi_buf, 8_u64))
     expect(h.be_u32(cap_bytes, 0_u64)).to_eq(31_u32)   # last LBA = 32 - 1
     expect(h.be_u32(cap_bytes, 4_u64)).to_eq(2048_u32) # block size = 2048
 
@@ -299,7 +299,7 @@ describe "ahci (ICH9 SATA & ATAPI CD-ROM HBA)" do
     cdb_r10[5] = 20_u8 # LBA 20 (big-endian)
     cdb_r10[8] = 1_u8  # 1 sector (2048B)
     ahci_issue_atapi!(mut ctrl, base, 1_u64, clb1, ctba1, cdb_r10, atapi_buf, 2048_u32, mut mem)
-    expect(h.arr_to_str(mem.read_bytes(atapi_buf, 14_u64).unwrap)).to_eq("ATAPI-CDROM-OK")
+    expect(h.arr_to_str(ok!(mem.read_bytes(atapi_buf, 14_u64)))).to_eq("ATAPI-CDROM-OK")
 
     # Hot eject & re-insert CD-ROM
     h.ok_unit!(ctrl.eject_port!(1_u32, true))
@@ -332,21 +332,21 @@ describe "iso9660 and boot" do
     initrd_payload = h.str_to_arr("INITRD-CPIO-ARCHIVE")
     h.ok_unit!(h.create_synthetic_iso!(iso_path, kern_payload, initrd_payload, "ISO-README-123"))
 
-    iso = iso9660.Iso9660Image.open(iso_path).unwrap
-    root_entries = iso.list_dir("/").unwrap
+    iso = ok!(iso9660.Iso9660Image.open(iso_path))
+    root_entries = ok!(iso.list_dir("/"))
     expect(root_entries.size).to_be_ge(2_u64)
-    expect(h.arr_to_str(iso.read_file("/README.TXT").unwrap)).to_eq("ISO-README-123")
-    expect(h.arr_to_str(iso.read_file("/casper/initrd").unwrap)).to_eq("INITRD-CPIO-ARCHIVE")
+    expect(h.arr_to_str(ok!(iso.read_file("/README.TXT")))).to_eq("ISO-README-123")
+    expect(h.arr_to_str(ok!(iso.read_file("/casper/initrd")))).to_eq("INITRD-CPIO-ARCHIVE")
     expect(iso.lookup("/does/not/exist")).to_be_err
 
     # Extract to file & GuestMemory
     expect(iso.extract_to_file("/casper/initrd", ext_path)).to_be_ok_eq(initrd_payload.size)
-    mem = memory.GuestMemory.allocate_ram(1048576_u64, false).unwrap
+    mem = ok!(memory.GuestMemory.allocate_ram(1048576_u64, false))
     expect(iso.extract_to_guest_mem!("/casper/initrd", mut mem, 0x10000_u64)).to_be_ok_eq(initrd_payload.size)
-    expect(h.arr_to_str(mem.read_bytes(0x10000_u64, initrd_payload.size).unwrap)).to_eq("INITRD-CPIO-ARCHIVE")
+    expect(h.arr_to_str(ok!(mem.read_bytes(0x10000_u64, initrd_payload.size)))).to_eq("INITRD-CPIO-ARCHIVE")
 
     # find_linux_boot_files discovers /casper/vmlinuz & /casper/initrd
-    bf = iso.find_linux_boot_files.unwrap
+    bf = ok!(iso.find_linux_boot_files)
     expect(bf.kernel_path).to_contain("vmlinuz")
     expect(bf.initrd_path).to_contain("initrd")
 
@@ -367,7 +367,7 @@ describe "iso9660 and boot" do
 
     # Valid bzImage parsing
     bz = h.build_synthetic_bzimage(h.str_to_arr("HELLO-64BIT-PAYLOAD"))
-    info = boot.parse_bzimage_header(bz).unwrap
+    info = ok!(boot.parse_bzimage_header(bz))
     expect(info.protocol_version.to_u64).to_eq(0x020F_u64)
     expect(info.relocatable).to_be_true
     expect(info.payload_size).to_eq(19_u64)
@@ -386,15 +386,15 @@ describe "iso9660 and boot" do
     expect(encoded.size).to_eq(ovmf_e820.size * 20_u64)
 
     # install_platform_tables! + populate_fw_cfg!
-    mem = memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false).unwrap
+    mem = ok!(memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false))
     acfg = acpi.AcpiConfig.standard(4_u32, true)
     atables = acpi.AcpiTables.generate(acfg)
     stables = acpi.SmbiosTables.generate(acpi.SmbiosConfig.standard("48595052-1100-4000-8000-000000000002", "Hyperion Boot Spec", 4_u32, 2048_u64))
     h.ok_unit!(boot.install_platform_tables!(mut mem, atables, stables))
 
-    rsdp_in_ram = mem.read_bytes(acpi.ACPI_RSDP_GPA, 36_u64).unwrap
+    rsdp_in_ram = ok!(mem.read_bytes(acpi.ACPI_RSDP_GPA, 36_u64))
     expect(acpi.verify_rsdp_checksum(rsdp_in_ram)).to_be_true
-    sm_in_ram = mem.read_bytes(acpi.SMBIOS_ENTRY_GPA, 5_u64).unwrap
+    sm_in_ram = ok!(mem.read_bytes(acpi.SMBIOS_ENTRY_GPA, 5_u64))
     expect(h.arr_to_str(sm_in_ram)).to_eq("_SM3_")
 
     fw = firmware.FwCfg.create(4_u32, 4_u32, 2048_u64 * 1048576_u64, false)

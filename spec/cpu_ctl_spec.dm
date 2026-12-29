@@ -74,7 +74,7 @@ describe "CPU-02: Virtual NUMA Topology (SRAT, SLIT & mbind Planner)" do
     expect(sig4(srat)).to_eq("SRAT")
     expect(cpu.verify_acpi_table_checksum?(srat)).to_be_true
 
-    slit = cpu.build_slit_table(2_u64, 21_u8).unwrap
+    slit = ok!(cpu.build_slit_table(2_u64, 21_u8))
     expect(sig4(slit)).to_eq("SLIT")
     expect(slit.size).to_eq(cpu.slit_table_size(2_u64))
     expect(cpu.verify_acpi_table_checksum?(slit)).to_be_true
@@ -95,7 +95,7 @@ end
 #[cfg(test)]
 describe "CPU-03, CPU-05, CPU-06: Hotplug, Nested VMX/SVM/eVMCS, vPMU & Steal Time" do
   it "manages vCPU hot-add/hot-remove transitions and emits ACPI GED AML" do
-    mut hp = cpu.CpuHotplugController.create(2_u32, 4_u32, 9_u32).unwrap
+    mut hp = ok!(cpu.CpuHotplugController.create(2_u32, 4_u32, 9_u32))
     expect(hp.online_count).to_eq(2_u32)
     expect(hp.hot_add!(2_u32).ok?).to_be_true
     expect(hp.online_count).to_eq(3_u32)
@@ -134,8 +134,8 @@ describe "CPU-03, CPU-05, CPU-06: Hotplug, Nested VMX/SVM/eVMCS, vPMU & Steal Ti
     expect((feats & cpu.KVM_FEATURE_STEAL_TIME) != 0_u32).to_be_true
     expect((feats & cpu.KVM_FEATURE_PV_UNHALT) != 0_u32).to_be_true
 
-    expect(pv.record_steal_sample!(5000_u64).unwrap).to_eq(5000_u64)
-    expect(pv.record_steal_sample!(12000_u64).unwrap).to_eq(7000_u64)
+    expect(ok!(pv.record_steal_sample!(5000_u64))).to_eq(5000_u64)
+    expect(ok!(pv.record_steal_sample!(12000_u64))).to_eq(7000_u64)
     expect(pv.record_steal_sample!(10000_u64).err?).to_be_true
     pv.pv_spinlock_kick!
     expect(pv.pv_kick_count).to_eq(1_u64)
@@ -160,7 +160,7 @@ describe "CTL-01 & CTL-02: HyperionCtl v2 Transactional Reconfig & Cloud-Native 
     expect(plan1.all_hot_applicable).to_be_true
     expect(plan1.changes.size).to_eq(5_u64)
 
-    gen2 = eng.apply!(plan1).unwrap
+    gen2 = ok!(eng.apply!(plan1))
     expect(gen2).to_eq(2_u64)
     expect(eng.current.vcpus).to_eq(8_u32)
 
@@ -177,14 +177,14 @@ describe "CTL-01 & CTL-02: HyperionCtl v2 Transactional Reconfig & Cloud-Native 
     expect(eng.apply!(bad_plan).err?).to_be_true
 
     # Rollback restores previous state and bumps generation
-    gen3 = eng.rollback!.unwrap
+    gen3 = ok!(eng.rollback!)
     expect(gen3).to_eq(3_u64)
     expect(eng.current.vcpus).to_eq(4_u32)
     expect(eng.current.ram_mib).to_eq(4096_u64)
   end
 
   it "parses OCI/Kata bundle specs and builds cloud-init & Ignition fw_cfg payloads" do
-    spec = ctl.parse_oci_kata_bundle("{\"id\":\"kata-pod-1\",\"rootfs\":\"/mnt/rootfs\",\"vcpus\":4,\"memory_mib\":2048}").unwrap
+    spec = ok!(ctl.parse_oci_kata_bundle("{\"id\":\"kata-pod-1\",\"rootfs\":\"/mnt/rootfs\",\"vcpus\":4,\"memory_mib\":2048}"))
     expect(spec.container_id).to_eq("kata-pod-1")
     expect(spec.vcpus).to_eq(4_u32)
     expect(spec.memory_mib).to_eq(2048_u64)
@@ -195,7 +195,7 @@ describe "CTL-01 & CTL-02: HyperionCtl v2 Transactional Reconfig & Cloud-Native 
     expect(ci[0].selector_name).to_eq("opt/org.hyperion/cloud-init/meta-data")
     expect(ci[1].selector_name).to_eq("opt/org.hyperion/cloud-init/user-data")
 
-    ign = ctl.build_ignition_fw_cfg("{\"ignition\":{\"version\":\"3.4.0\"}}").unwrap
+    ign = ok!(ctl.build_ignition_fw_cfg("{\"ignition\":{\"version\":\"3.4.0\"}}"))
     expect(ign.selector_name).to_eq("opt/com.coreos/config")
     expect(ctl.build_ignition_fw_cfg("bad").err?).to_be_true
   end
@@ -213,11 +213,11 @@ describe "CTL-03, CTL-04, CTL-05: hyperion img, libhyperion C ABI & cgroups v2 Q
     expect(ctl.ManagedDiskImage.open("/tmp/hyperion_definitely_missing_99999.qcow2").err?).to_be_true
 
     # Create a real 1 MiB QCOW2 v3 file on disk
-    mut img = ctl.ManagedDiskImage.create(qpath, ctl.DiskImageFormat::ImgQcow2, 1048576_u64).unwrap
+    mut img = ok!(ctl.ManagedDiskImage.create(qpath, ctl.DiskImageFormat::ImgQcow2, 1048576_u64))
     expect(fs.exists?(qpath)).to_be_true
 
     # Verify real on-disk magic bytes QFI\xfb and version 3
-    raw_bytes = fs.read_bytes(qpath).unwrap
+    raw_bytes = ok!(fs.read_bytes(qpath))
     expect(raw_bytes.size >= 262144_u64).to_be_true
     expect(raw_bytes[0]).to_eq(0x51_u8)
     expect(raw_bytes[1]).to_eq(0x46_u8)
@@ -226,12 +226,12 @@ describe "CTL-03, CTL-04, CTL-05: hyperion img, libhyperion C ABI & cgroups v2 Q
     expect(raw_bytes[7]).to_eq(3_u8)
 
     # Verify qcow2.BlockImage.open opens the newly created QCOW2 v3 file cleanly
-    mut blk = qcow2.BlockImage.open(qpath, true).unwrap
+    mut blk = ok!(qcow2.BlockImage.open(qpath, true))
     expect(blk.size_bytes).to_eq(1048576_u64)
     blk.close!
 
     # Re-open via ManagedDiskImage.open and run real check
-    opened = ctl.ManagedDiskImage.open(qpath).unwrap
+    opened = ok!(ctl.ManagedDiskImage.open(qpath))
     expect(opened.virtual_size).to_eq(1048576_u64)
     expect(opened.info_json.find("\"qcow2\"").some?).to_be_true
     chk = img.check
@@ -241,21 +241,21 @@ describe "CTL-03, CTL-04, CTL-05: hyperion img, libhyperion C ABI & cgroups v2 Q
     # Resize on disk (grow ok, shrink err) and verify persistence via fresh open
     expect(img.resize!(2097152_u64).ok?).to_be_true
     expect(img.resize!(524288_u64).err?).to_be_true
-    reopened_sz = ctl.ManagedDiskImage.open(qpath).unwrap
+    reopened_sz = ok!(ctl.ManagedDiskImage.open(qpath))
     expect(reopened_sz.virtual_size).to_eq(2097152_u64)
 
     # Snapshot + Rebase on disk and verify backing_file persists
-    sid = img.create_snapshot!("pre-upgrade").unwrap
+    sid = ok!(img.create_snapshot!("pre-upgrade"))
     expect(sid).to_eq(1_u32)
     expect(img.rebase!("/tmp/base.qcow2").ok?).to_be_true
-    reopened_rb = ctl.ManagedDiskImage.open(qpath).unwrap
+    reopened_rb = ok!(ctl.ManagedDiskImage.open(qpath))
     expect(reopened_rb.backing_file).to_eq("/tmp/base.qcow2")
 
     # Clear backing file before convert so qcow2.BlockImage.open doesn't look for /tmp/base.qcow2
     expect(img.rebase!("").ok?).to_be_true
-    raw_img = img.convert(rpath, ctl.DiskImageFormat::ImgRaw).unwrap
+    raw_img = ok!(img.convert(rpath, ctl.DiskImageFormat::ImgRaw))
     expect(fs.exists?(rpath)).to_be_true
-    expect(fs.stat(rpath).unwrap.size).to_eq(2097152)
+    expect(ok!(fs.stat(rpath)).size).to_eq(2097152)
     expect(raw_img.cluster_size).to_eq(4096_u64)
     expect(raw_img.create_snapshot!("nope").err?).to_be_true
 
@@ -266,14 +266,14 @@ describe "CTL-03, CTL-04, CTL-05: hyperion img, libhyperion C ABI & cgroups v2 Q
   it "manages generational handles in libhyperion C ABI facade" do
     mut rt = ctl.LibHyperionRuntime.create(2_u32)
     cfg = ctl.LibHyperionVmConfigC.new(vcpus: 2_u32, ram_mib: 1024_u64, flags: 0_u32)
-    h1 = rt.vm_create!(cfg).unwrap
-    h2 = rt.vm_create!(cfg).unwrap
+    h1 = ok!(rt.vm_create!(cfg))
+    h2 = ok!(rt.vm_create!(cfg))
     # Capacity exhausted -> NOMEM
     expect(rt.vm_create!(cfg).err?).to_be_true
 
     expect(rt.vm_start!(h1)).to_eq(ctl.LIBHYPERION_OK)
     expect(rt.vm_start!(h1)).to_eq(ctl.LIBHYPERION_ERR_STATE)
-    info = rt.vm_info(h1).unwrap
+    info = ok!(rt.vm_info(h1))
     expect(info.vcpus).to_eq(2_u32)
     expect(info.running).to_eq(1_u32)
 

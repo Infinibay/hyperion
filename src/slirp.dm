@@ -530,7 +530,7 @@ impl SlirpStack
     eth_type = be_u16(frame, 12_u64)
     return nil if eth_type != ETH_TYPE_IPV4
     ip = parse_ipv4_header(frame, 14_u64) or return nil
-    return nil if ip.proto != PROTO_UDP
+    return nil if ip.proto != IP_PROTO_UDP
     l4_off = 14_u64 + ip.ihl
     udp = parse_udp_header(frame, l4_off) or return nil
     return nil if udp.dst_port != 67_u16

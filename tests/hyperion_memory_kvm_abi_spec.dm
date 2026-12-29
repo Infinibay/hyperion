@@ -202,9 +202,9 @@ describe "kvm_abi" do
       sfd = kvm_abi.unix_accept(lfd)
       expect(sfd).to_be_ge(0_i32)
 
-      expect(kvm_abi.fd_read_nonblock(sfd, 64_u64).unwrap.size).to_eq(0_u64)
+      expect(ok!(kvm_abi.fd_read_nonblock(sfd, 64_u64)).size).to_eq(0_u64)
       expect(kvm_abi.fd_write_all(cfd, "PING-UNIX".as_bytes)).to_eq(0_i32)
-      expect(h.arr_to_str(kvm_abi.fd_read_nonblock(sfd, 64_u64).unwrap)).to_eq("PING-UNIX")
+      expect(h.arr_to_str(ok!(kvm_abi.fd_read_nonblock(sfd, 64_u64)))).to_eq("PING-UNIX")
       _ = kvm_abi.close_fd(cfd)
       match kvm_abi.fd_read_nonblock(sfd, 64_u64)
         when Err(code) then _ = expect(code).to_eq(0_i32)
@@ -385,19 +385,19 @@ describe "memory" do
       fx_fw = Factory.build(SlotFixture, :firmware)
       fx_vram = Factory.build(SlotFixture, :vram)
 
-      mfd_id = mem.add_memfd_slot!(fx_mfd.gpa, fx_mfd.size, fx_mfd.label, true).unwrap
+      mfd_id = ok!(mem.add_memfd_slot!(fx_mfd.gpa, fx_mfd.size, fx_mfd.label, true))
       expect(test.some!(mem.slot_by_id(mfd_id)).kvm_flags).to_eq(kvm_abi.KVM_MEM_READONLY)
 
-      fw_ro_id = mem.add_firmware_ro_slot!(fx_fw.gpa, fx_fw.size, fx_fw.label).unwrap
-      fw_rw_id = mem.add_firmware_rw_slot!(0xFFDF_0000_u64, 65536_u64, "ovmf-vars").unwrap
+      fw_ro_id = ok!(mem.add_firmware_ro_slot!(fx_fw.gpa, fx_fw.size, fx_fw.label))
+      fw_rw_id = ok!(mem.add_firmware_rw_slot!(0xFFDF_0000_u64, 65536_u64, "ovmf-vars"))
       expect(test.some!(mem.slot_by_id(fw_ro_id)).kvm_flags).to_eq(kvm_abi.KVM_MEM_READONLY)
       expect(test.some!(mem.slot_by_id(fw_ro_id)).ram?).to_be_false
       expect(test.some!(mem.slot_by_id(fw_rw_id)).kvm_flags).to_eq(0_u32)
 
       # VRAM allocation & live relocation
-      vram_res = mem.alloc_vram_slot!(fx_vram.gpa, fx_vram.size, fx_vram.label).unwrap
+      vram_res = ok!(mem.alloc_vram_slot!(fx_vram.gpa, fx_vram.size, fx_vram.label))
       h.ok_unit!(mem.write_u32!(fx_vram.gpa + 0x40_u64, 0x00FF_AA55_u32))
-      reloc = mem.relocate_slot!(vram_res.slot_id, 0xD000_0000_u64).unwrap
+      reloc = ok!(mem.relocate_slot!(vram_res.slot_id, 0xD000_0000_u64))
       expect(reloc.gpa).to_eq(0xD000_0000_u64)
       expect(mem.read_u32(fx_vram.gpa + 0x40_u64)).to_be_err
       expect(mem.read_u32(0xD000_0040_u64)).to_be_ok_eq(0x00FF_AA55_u32)
@@ -409,14 +409,14 @@ describe "memory" do
       shm_path = "/tmp/hyperion_spec_mem_ext.shm"
       _ = kvm_abi.unlink_path(shm_path)
       expect(mem.map_external_shm!(shm_path, 0x40_0000_0000_u64, 65536_u64, false)).to_be_err
-      ext1 = mem.map_external_shm!(shm_path, 0x40_0000_0000_u64, 65536_u64, true).unwrap
+      ext1 = ok!(mem.map_external_shm!(shm_path, 0x40_0000_0000_u64, 65536_u64, true))
       expect(ext1.created_new).to_be_true
       h.ok_unit!(mem.write_bytes!(0x40_0000_0000_u64, h.str_to_arr("KEEP-ME-INTACT")))
 
       mem2 = memory.GuestMemory.new_empty
-      ext2 = mem2.map_external_shm!(shm_path, 0x40_0000_0000_u64, 65536_u64, false).unwrap
+      ext2 = ok!(mem2.map_external_shm!(shm_path, 0x40_0000_0000_u64, 65536_u64, false))
       expect(ext2.created_new).to_be_false
-      expect(h.arr_to_str(mem2.read_bytes(0x40_0000_0000_u64, 14_u64).unwrap)).to_eq("KEEP-ME-INTACT")
+      expect(h.arr_to_str(ok!(mem2.read_bytes(0x40_0000_0000_u64, 14_u64)))).to_eq("KEEP-ME-INTACT")
       expect(mem2.map_external_shm!(shm_path, 0x41_0000_0000_u64, 131072_u64, false)).to_be_err
 
       # Bulk copy, zero, reclaim, load_file_at!
@@ -437,7 +437,7 @@ describe "memory" do
       expect(kvm_abi.fd_write_bytes(lfd, h.str_to_arr("FIRMWARE-PAYLOAD-1234"))).to_eq(0_i32)
       _ = kvm_abi.close_fd(lfd)
       expect(mem.load_file_at!(0x12_0000_u64, load_path)).to_be_ok_eq(21_u64)
-      expect(h.arr_to_str(mem.read_bytes(0x12_0000_u64, 21_u64).unwrap)).to_eq("FIRMWARE-PAYLOAD-1234")
+      expect(h.arr_to_str(ok!(mem.read_bytes(0x12_0000_u64, 21_u64)))).to_eq("FIRMWARE-PAYLOAD-1234")
       expect(mem.load_file_at!(0x12_0000_u64, "/tmp/no_such_hyperion_file_999.bin")).to_be_err
       expect(mem.load_file_at!(0x1F_FFF8_u64, load_path)).to_be_err
 
@@ -448,7 +448,7 @@ describe "memory" do
     end
 
     it "splits 4 GiB RAM cleanly around the 3..4 GiB PCI MMIO hole" do
-      mem4g = memory.GuestMemory.allocate_ram(4096_u64 * 1048576_u64, false).unwrap
+      mem4g = ok!(memory.GuestMemory.allocate_ram(4096_u64 * 1048576_u64, false))
       expect(mem4g.slot_count).to_eq(2_u64)
       expect(mem4g.low_ram_size).to_eq(memory.LOW_RAM_MAX)
       expect(mem4g.high_ram_size).to_eq(1024_u64 * 1048576_u64)

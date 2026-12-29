@@ -69,7 +69,7 @@ describe "HyperNet (0x4859:0x0400) Native PCIe NIC" do
     gw_ip = fw.ipv4_pack(10_u8, 10_u8, 100_u8, 1_u8)
     dns_ip = fw.ipv4_pack(1_u8, 1_u8, 1_u8, 1_u8)
 
-    mut dev = hnet.HyperNetDevice.create(
+    mut dev = match hnet.HyperNetDevice.create(
       vm_mac,
       queue_pairs: 4_u16,
       ring_size: 64_u32,
@@ -80,7 +80,12 @@ describe "HyperNet (0x4859:0x0400) Native PCIe NIC" do
       dns1_ipv4: dns_ip,
       mtu: 1500_u16,
       anti_spoof_active: true
-    ).unwrap
+    )
+      when Ok(d) then d
+      when Err(_)
+        assert(false)
+        return 0
+    end
 
     expect(dev.bar0_read(0x0000_u64, 4_u32)).to_eq(hnet.HNET_MAGIC.to_u64)
     expect(dev.bar0_read(0x0004_u64, 4_u32)).to_eq(hnet.HNET_VERSION.to_u64)
@@ -100,7 +105,7 @@ describe "HyperNet (0x4859:0x0400) Native PCIe NIC" do
     gw_ip = fw.ipv4_pack(10_u8, 10_u8, 100_u8, 1_u8)
     pub_ip = fw.ipv4_pack(93_u8, 184_u8, 216_u8, 34_u8)
 
-    mut dev = hnet.HyperNetDevice.create(
+    mut dev = match hnet.HyperNetDevice.create(
       vm_mac,
       queue_pairs: 2_u16,
       ring_size: 32_u32,
@@ -109,7 +114,12 @@ describe "HyperNet (0x4859:0x0400) Native PCIe NIC" do
       prefix_len: 24_u8,
       gateway_ipv4: gw_ip,
       dns1_ipv4: gw_ip
-    ).unwrap
+    )
+      when Ok(d) then d
+      when Err(_)
+        assert(false)
+        return 0
+    end
 
     mut pipeline = pipe.VmNetPipeline.create_for_vm(
       vm_mac, vm_ip, 24_u32, gw_ip, gw_ip, true, true,

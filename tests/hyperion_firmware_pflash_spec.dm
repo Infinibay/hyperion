@@ -63,7 +63,7 @@ describe "firmware (fw_cfg & DebugCon)" do
     expect(sel_ro.to_u64).to_eq(sel_ro2.to_u64)
     sel_rw = fw.set_file_str!("etc/scratch", "00000000", true)
     _ = fw.set_pci_mmio64_mb!(65536_u64)
-    expect(fw.file_selector("etc/greeting").unwrap.to_u64).to_eq(sel_ro.to_u64)
+    expect(some!(fw.file_selector("etc/greeting")).to_u64).to_eq(sel_ro.to_u64)
     expect(fw.file_selector("etc/missing")).to_be_none
 
     mem = match memory.GuestMemory.allocate_ram(1048576_u64, false)
@@ -86,11 +86,11 @@ describe "firmware (fw_cfg & DebugCon)" do
             (((dma_desc_gpa >> 8_u64) & 0xFF_u64) << 16_u64) |
             (((dma_desc_gpa >> 16_u64) & 0xFF_u64) << 8_u64) |
             ((dma_desc_gpa >> 24_u64) & 0xFF_u64)
-    _ = fw.pio_write_with_mem!(firmware.FW_CFG_PORT_DMA_HI, 4_u8, 0_u32, mut mem).unwrap
+    _ = ok!(fw.pio_write_with_mem!(firmware.FW_CFG_PORT_DMA_HI, 4_u8, 0_u32, mut mem))
     expect(fw.pio_write_with_mem!(firmware.FW_CFG_PORT_DMA_LO, 4_u8, lo_be.to_u32, mut mem)).to_be_ok_eq(true)
     expect(fw.dma_op_count).to_eq(1_u64)
     expect(mem.read_u32(dma_desc_gpa)).to_be_ok_eq(0_u32)
-    expect(h.arr_to_str(mem.read_bytes(dma_dst_gpa, 15_u64).unwrap)).to_eq("HELLO-FW-CFG-V2")
+    expect(h.arr_to_str(ok!(mem.read_bytes(dma_dst_gpa, 15_u64)))).to_eq("HELLO-FW-CFG-V2")
 
     # SKIP(6) + READ(6) -> "FW-CFG"
     fw.select!(sel_ro)
@@ -104,7 +104,7 @@ describe "firmware (fw_cfg & DebugCon)" do
     h.put_be_u64!(mut desc_buf, 8_u64, dma_dst_gpa + 64_u64)
     h.ok_unit!(mem.write_bytes!(dma_desc_gpa, desc_buf))
     _ = dma_exec_ok!(mut fw, dma_desc_gpa, mut mem)
-    expect(h.arr_to_str(mem.read_bytes(dma_dst_gpa + 64_u64, 6_u64).unwrap)).to_eq("FW-CFG")
+    expect(h.arr_to_str(ok!(mem.read_bytes(dma_dst_gpa + 64_u64, 6_u64)))).to_eq("FW-CFG")
 
     # WRITE to writable file succeeds & reads back
     h.ok_unit!(mem.write_bytes!(dma_dst_gpa + 128_u64, h.str_to_arr("WRITTEN!")))
@@ -118,7 +118,7 @@ describe "firmware (fw_cfg & DebugCon)" do
     h.put_be_u64!(mut desc_buf, 8_u64, dma_dst_gpa + 192_u64)
     h.ok_unit!(mem.write_bytes!(dma_desc_gpa, desc_buf))
     _ = dma_exec_ok!(mut fw, dma_desc_gpa, mut mem)
-    expect(h.arr_to_str(mem.read_bytes(dma_dst_gpa + 192_u64, 8_u64).unwrap)).to_eq("WRITTEN!")
+    expect(h.arr_to_str(ok!(mem.read_bytes(dma_dst_gpa + 192_u64, 8_u64)))).to_eq("WRITTEN!")
 
     # WRITE to RO file leaves contents untouched; OOB guest address sets error=true
     h.put_be_u32!(mut desc_buf, 0_u64, (sel_ro.to_u32 << 16_u32) | firmware.FW_CFG_DMA_CTL_SELECT | firmware.FW_CFG_DMA_CTL_WRITE)
@@ -131,7 +131,7 @@ describe "firmware (fw_cfg & DebugCon)" do
     h.put_be_u64!(mut desc_buf, 8_u64, dma_dst_gpa + 256_u64)
     h.ok_unit!(mem.write_bytes!(dma_desc_gpa, desc_buf))
     _ = dma_exec_ok!(mut fw, dma_desc_gpa, mut mem)
-    expect(h.arr_to_str(mem.read_bytes(dma_dst_gpa + 256_u64, 5_u64).unwrap)).to_eq("HELLO")
+    expect(h.arr_to_str(ok!(mem.read_bytes(dma_dst_gpa + 256_u64, 5_u64)))).to_eq("HELLO")
 
     h.put_be_u32!(mut desc_buf, 0_u64, (sel_ro.to_u32 << 16_u32) | firmware.FW_CFG_DMA_CTL_SELECT | firmware.FW_CFG_DMA_CTL_READ)
     h.put_be_u32!(mut desc_buf, 4_u64, 4_u32)

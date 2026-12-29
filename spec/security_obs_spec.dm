@@ -148,7 +148,7 @@ describe "SEC-01: Jailer & Strict Sandboxing" do
 
       prog_res = sb.build
       expect(prog_res.ok?).to_be_true
-      prog = prog_res.unwrap
+      prog = ok!(prog_res)
 
       # Allowed KVM & block syscalls return SECCOMP_RET_ALLOW
       expect(prog.evaluate(jailer.AUDIT_ARCH_X86_64, jailer.SYS_IOCTL)).to_eq(jailer.SECCOMP_RET_ALLOW)
@@ -206,7 +206,7 @@ describe "SEC-01: Jailer & Strict Sandboxing" do
 
       plan_res = cfg.build_plan
       expect(plan_res.ok?).to_be_true
-      plan = plan_res.unwrap
+      plan = ok!(plan_res)
       expect(plan.chroot_dir).to_eq("/srv/hyperion/jail/vm-sec-1/root")
       expect(plan.steps).to_have_len(10)
       expect(plan.steps[6].order).to_eq(7_u32) # DropPrivileges
@@ -236,7 +236,7 @@ describe "SEC-04: Device-Process Isolation (vhost-user)" do
       "/run/hyperion/vhost"
     )
     expect(manifest_res.ok?).to_be_true
-    m = manifest_res.unwrap
+    m = ok!(manifest_res)
 
     # Distinct VMM uid (2001) vs worker uid (3001) passes
     expect(enforcer.validate_handoff(2001_u32, m).ok?).to_be_true
@@ -315,7 +315,7 @@ describe "SEC-03: Confidential Computing (SEV-SNP / TDX)" do
   it "validates guest_memfd policies, tracks private/shared page conversions, and seals vTPM seed" do
     snp = conf.GuestMemfdDesc.for_sev_snp(64_u64 * 4096_u64, true, false)
     expect(snp.ok?).to_be_true
-    expect(snp.unwrap.kvm_ioctl_nr).to_eq(conf.KVM_CREATE_GUEST_MEMFD)
+    expect(ok!(snp).kvm_ioctl_nr).to_eq(conf.KVM_CREATE_GUEST_MEMFD)
 
     tdx = conf.GuestMemfdDesc.for_intel_tdx(32_u64 * 4096_u64, false)
     expect(tdx.ok?).to_be_true
@@ -348,7 +348,7 @@ describe "SEC-03: Confidential Computing (SEV-SNP / TDX)" do
     sealed = conf.seal_vtpm_seed("vm-tdx-9", conf.TeeKind::IntelTdx, wrap_key, nonce, raw_seed, 0x00FF_u32)
     unsealed = conf.unseal_vtpm_seed(sealed, wrap_key)
     expect(unsealed.ok?).to_be_true
-    expect(bytes_equal?(unsealed.unwrap, raw_seed)).to_be_true
+    expect(bytes_equal?(ok!(unsealed), raw_seed)).to_be_true
 
     # Wrong wrapping key fails AEAD tag check
     bad_key = make_fixed32(0x44_u8)
@@ -437,7 +437,7 @@ describe "SEC-06: Disk Encryption at Rest & Volatile RAM Zeroize" do
   it "manages keyslots, encrypts/decrypts sectors with distinct tweaks, and zeroizes keys & RAM" do
     mgr_res = conf.DiskCryptoManager.create(512_u64)
     expect(mgr_res.ok?).to_be_true
-    mgr = mgr_res.unwrap
+    mgr = ok!(mgr_res)
 
     master_key = make_bytes_pattern(64_u64, 0x5A_u8)
     salt = make_fixed16(0x12_u8)
@@ -451,15 +451,15 @@ describe "SEC-06: Disk Encryption at Rest & Volatile RAM Zeroize" do
 
     # Encrypt & decrypt 512B sector
     pt = make_bytes_pattern(512_u64, 0x71_u8)
-    ct0 = mgr.encrypt_sector(0_u64, pt).unwrap
-    ct1 = mgr.encrypt_sector(1_u64, pt).unwrap
+    ct0 = ok!(mgr.encrypt_sector(0_u64, pt))
+    ct1 = ok!(mgr.encrypt_sector(1_u64, pt))
 
     # Ciphertext must differ from plaintext and across different sector numbers (tweak separation)
     expect(bytes_equal?(ct0, pt)).to_be_false
     expect(bytes_equal?(ct0, ct1)).to_be_false
 
     # Decryption round-trips identically
-    dec0 = mgr.decrypt_sector(0_u64, ct0).unwrap
+    dec0 = ok!(mgr.decrypt_sector(0_u64, ct0))
     expect(bytes_equal?(dec0, pt)).to_be_true
 
     # Single-bit ciphertext tamper must cause full 16-byte AES block avalanche (not 1-bit stream malleability)
@@ -470,7 +470,7 @@ describe "SEC-06: Disk Encryption at Rest & Volatile RAM Zeroize" do
       ti += 1_u64
     end
     tampered[0] = tampered[0] ^ 0x01_u8
-    dec_tampered = mgr.decrypt_sector(0_u64, tampered).unwrap
+    dec_tampered = ok!(mgr.decrypt_sector(0_u64, tampered))
     diff_bytes = 0_u64
     di = 0_u64
     while di < 16_u64
@@ -550,7 +550,7 @@ describe "OBS-01: Deterministic I/O Recorder & Forensic Rollback" do
 
     # Deterministic replay
     rec.reset_replay!
-    first_ev = rec.replay_next!.unwrap
+    first_ev = some!(rec.replay_next!)
     expect(first_ev.addr).to_eq(0x3F8_u64)
 
     # Forensic rollback to checkpoint truncates event #3 and preserves valid chain
@@ -597,7 +597,7 @@ describe "OBS-02: GDB RSP Codec & ELF64 Crash Dump Builder" do
 
     hdr_res = dump.build_header
     expect(hdr_res.ok?).to_be_true
-    hdr = hdr_res.unwrap
+    hdr = ok!(hdr_res)
 
     # 64B Ehdr + 3*56B Phdr (1 PT_NOTE + 2 PT_LOAD) + 32B note = 264B
     expect(hdr.size).to_eq(264_u64)
@@ -643,13 +643,13 @@ end
 #[cfg(test)]
 describe "OBS-04: Multiplexed Serial Console & Early-Boot Ring Buffer" do
   it "wraps circular ring buffer cleanly and replays early-boot logs to late-attaching clients" do
-    ring = obs.BootRingBuffer.create(8_u64).unwrap
+    ring = ok!(obs.BootRingBuffer.create(8_u64))
     ring.write_str!("0123456789AB")
     expect(ring.len).to_eq(8_u64)
     expect(ring.overwritten_bytes).to_eq(4_u64)
     expect(ring.snapshot_string).to_eq("456789AB")
 
-    con = obs.MultiplexedSerialConsole.create(64_u64).unwrap
+    con = ok!(obs.MultiplexedSerialConsole.create(64_u64))
     con.emit_guest_output!("[BOOT] Linux 6.12\n")
 
     # Late-attaching client receives early-boot ring replay
@@ -662,8 +662,8 @@ describe "OBS-04: Multiplexed Serial Console & Early-Boot Ring Buffer" do
 
     # New output fans out to both clients
     con.emit_guest_output!("login: ")
-    expect(con.drain_client!("cli-admin").unwrap).to_eq("[BOOT] Linux 6.12\nlogin: ")
-    expect(con.drain_client!("cli-log").unwrap).to_eq("login: ")
+    expect(some!(con.drain_client!("cli-admin"))).to_eq("[BOOT] Linux 6.12\nlogin: ")
+    expect(some!(con.drain_client!("cli-log"))).to_eq("login: ")
     expect(con.detach_client!("cli-log")).to_be_true
   end
 end

@@ -1491,6 +1491,7 @@ impl VirtualMachine
       _ = try @vcpus[vi].set_sregs(vs.to_kvm_sregs)
       _ = try @vcpus[vi].set_regs(vs.to_kvm_regs)
       _ = @vcpus[vi].set_mp_state(vs.mp_state)
+      @vcpus[vi].set_immediate_exit!(false)
       vi += 1_u64
     end
 
@@ -3215,7 +3216,7 @@ impl VirtualMachine
     gi = 0_u64
     while gi < @virtio_slots.size
       if @virtio_slots[gi].kind == VSLOT_GPU2D
-        deliver_msix_or_intx!(gi, @gpu2d.transport.config_msix_vector)
+        deliver_msix_or_intx!(gi, @gpu2d.transport.msix_config)
         break
       end
       gi += 1_u64

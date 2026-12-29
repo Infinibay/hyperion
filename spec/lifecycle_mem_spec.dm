@@ -126,10 +126,10 @@ describe "LIFE-04: Full VM Snapshot Engine" do
 
     encoded = s.encode_binary
     expect(encoded.ok?).to_be_true
-    mut raw = encoded.unwrap
+    mut raw = ok!(encoded)
     decoded = snap.decode_snapshot_binary(raw)
     expect(decoded.ok?).to_be_true
-    restored = decoded.unwrap
+    restored = ok!(decoded)
     expect(restored.snapshot_id).to_eq("snap-001")
     expect(restored.vcpus.size).to_eq(1_u64)
     expect(restored.vcpus[0_u64].rip).to_eq(0xFFFF_8000_0010_0000_u64)
@@ -138,7 +138,7 @@ describe "LIFE-04: Full VM Snapshot Engine" do
     expect(restored.devices.count).to_eq(1_u64)
     restored_dev = restored.devices.find("virtio-blk-0")
     expect(restored_dev.some?).to_be_true
-    rdev = restored_dev.unwrap
+    rdev = some!(restored_dev)
     expect(rdev.device_class).to_eq("virtio-blk")
     expect(rdev.payload.size).to_eq(4_u64)
     expect(rdev.payload[0_u64]).to_eq(0xDE_u8)
@@ -155,7 +155,7 @@ describe "LIFE-04: Full VM Snapshot Engine" do
     loaded_res = snap.load_snapshot_from_file(snap_path)
     _ = fs.remove_file(snap_path)
     expect(loaded_res.ok?).to_be_true
-    loaded = loaded_res.unwrap
+    loaded = ok!(loaded_res)
     expect(loaded.snapshot_id).to_eq("snap-001")
     expect(loaded.vcpus[0_u64].rip).to_eq(0xFFFF_8000_0010_0000_u64)
     expect(loaded.ram_regions[0_u64].data[0_u64]).to_eq(0x42_u8)
@@ -197,7 +197,7 @@ describe "LIFE-04: Full VM Snapshot Engine" do
 
     mem_res = gmem.GuestMemory.allocate_ram(4_u64 * 1_048_576_u64)
     expect(mem_res.ok?).to_be_true
-    mut gm = mem_res.unwrap
+    mut gm = ok!(mem_res)
 
     loaded_res = gm.load_file_slice_at!(0x0010_0000_u64, slice_path, 4096_u64, 4096_u64)
     _ = fs.remove_file(slice_path)
@@ -211,7 +211,7 @@ describe "LIFE-04: Full VM Snapshot Engine" do
     expect(gm.write_u64!(0x0020_1000_u64, 0x5555_6666_7777_8888_u64).ok?).to_be_true
     chunks_res = gm.collect_nonzero_ram_chunks(0_u64)
     expect(chunks_res.ok?).to_be_true
-    chunks = chunks_res.unwrap
+    chunks = ok!(chunks_res)
     expect(chunks.size).to_eq(2_u64)
     expect(chunks[0_u64].gpa).to_eq(0x0010_0000_u64)
     expect(chunks[0_u64].data.size).to_eq(4096_u64)
@@ -245,7 +245,7 @@ describe "LIFE-04: Full VM Snapshot Engine" do
     reloaded_res = snap.load_snapshot_from_file(sparse_path)
     _ = fs.remove_file(sparse_path)
     expect(reloaded_res.ok?).to_be_true
-    reloaded = reloaded_res.unwrap
+    reloaded = ok!(reloaded_res)
 
     r_regs = reloaded.vcpus[0_u64].to_kvm_regs
     r_sregs = reloaded.vcpus[0_u64].to_kvm_sregs
@@ -260,7 +260,7 @@ describe "LIFE-04: Full VM Snapshot Engine" do
 
     gm2_res = gmem.GuestMemory.allocate_ram(4_u64 * 1_048_576_u64)
     expect(gm2_res.ok?).to_be_true
-    mut gm2 = gm2_res.unwrap
+    mut gm2 = ok!(gm2_res)
     expect(reloaded.restore_ram_into!(mut gm2)).to_be_ok_eq(12288_u64)
     expect(gm2.read_u64(0x0020_0000_u64)).to_be_ok_eq(0x1111_2222_3333_4444_u64)
     expect(gm2.read_u64(0x0020_1000_u64)).to_be_ok_eq(0x5555_6666_7777_8888_u64)
@@ -290,7 +290,7 @@ describe "LIFE-01: vm.fork(), CoW Branch Tree & Post-Fork Crypto Hygiene" do
     # Valid fork succeeds and returns complete hygiene report
     ok_fork = tree.fork_branch!(1_u64, 0xAAAA_u64, 0xBBBB_u64, true, 12_500_u64)
     expect(ok_fork.ok?).to_be_true
-    report = ok_fork.unwrap
+    report = ok!(ok_fork)
     expect(report.branch_id).to_eq(2_u64)
     expect(report.new_vmgenid_lo).to_eq(0xAAAA_u64)
     expect(report.new_vmgenid_hi).to_eq(0xBBBB_u64)
@@ -304,7 +304,7 @@ describe "LIFE-01: vm.fork(), CoW Branch Tree & Post-Fork Crypto Hygiene" do
   it "tracks userfaultfd lazy CoW page materialization without double-copying" do
     tracker_res = snap.UffdFaultTracker.create(0x10_0000_u64, 4_u64 * snap.PAGE_SIZE_4K)
     expect(tracker_res.ok?).to_be_true
-    mut tracker = tracker_res.unwrap
+    mut tracker = ok!(tracker_res)
     expect(tracker.page_count).to_eq(4_u64)
 
     first_fault = tracker.handle_write_fault!(0x10_1000_u64)
@@ -323,7 +323,7 @@ describe "LIFE-01: vm.fork(), CoW Branch Tree & Post-Fork Crypto Hygiene" do
   it "LIVE: runs real Linux memfd_create + SYS_userfaultfd probe + mprotect MAP_PRIVATE CoW isolation" do
     fork_res = snap.LiveUffdFork.create("hyperion-cow-test", 2_u64 * snap.PAGE_SIZE_4K)
     expect(fork_res.ok?).to_be_true
-    mut live = fork_res.unwrap
+    mut live = ok!(fork_res)
 
     # Write parent RAM and observe shared initial read from child mapping
     expect(live.write_parent_u64!(0_u64, 0x1122_3344_5566_7788_u64).ok?).to_be_true
@@ -346,7 +346,7 @@ describe "LIFE-03: GPU-Aware Suspend / Resume & Heterogeneous Portability" do
   it "quiesces Helios SHM queue, checkpoints HFB0 scanout, and resumes on heterogeneous vendor GPU" do
     scanout_res = snap.Hfb0ScanoutMeta.create(1920_u32, 1080_u32, 4_u32, 7680_u32, 120_u64, 0x4000_u64, hdr_enabled: true)
     expect(scanout_res.ok?).to_be_true
-    scanout = scanout_res.unwrap
+    scanout = ok!(scanout_res)
     expect(scanout.framebuffer_bytes).to_eq(8_294_400_u64)
 
     req_caps = snap.GPU_CAP_VULKAN_1_3 | snap.GPU_CAP_HFB0_SCANOUT | snap.GPU_CAP_SHM_COHERENT
@@ -360,7 +360,7 @@ describe "LIFE-03: GPU-Aware Suspend / Resume & Heterogeneous Portability" do
 
     ckpt_res = coord.checkpoint!
     expect(ckpt_res.ok?).to_be_true
-    ckpt = ckpt_res.unwrap
+    ckpt = ok!(ckpt_res)
 
     # Target AMD GPU with matching capabilities and >= VRAM succeeds (heterogeneous portability)
     amd_target = snap.GpuTargetProfile.new(
@@ -412,7 +412,7 @@ describe "LIFE-06: ACPI S3/S4 Sleep States & Virtual Watchdog" do
   it "fires virtual watchdog action when heartbeat misses timeout" do
     wd_res = snap.VirtualWatchdog.create(snap.WatchdogKind::VirtioWatchdog, snap.WatchdogAction::Reset, 5000_u64)
     expect(wd_res.ok?).to_be_true
-    mut wd = wd_res.unwrap
+    mut wd = ok!(wd_res)
 
     wd.arm!(1000_u64)
     expect(wd.tick!(4000_u64).none?).to_be_true
@@ -443,7 +443,7 @@ describe "LIFE-02: Hitless VMM Live-Upgrade" do
 
     raw_res = manifest.encode_binary
     expect(raw_res.ok?).to_be_true
-    raw = raw_res.unwrap
+    raw = ok!(raw_res)
 
     good_gate = mig.UpgradeSecurityGate.new(
       target_binary_sha256: "sha256:aaa111",
@@ -471,7 +471,7 @@ describe "LIFE-02: Hitless VMM Live-Upgrade" do
     expect(coord.transfer_fds!(2_u32).ok?).to_be_true
     dec_res = coord.deserialize_state!(raw)
     expect(dec_res.ok?).to_be_true
-    expect(dec_res.unwrap.vm_state_len).to_eq(3_u32)
+    expect(ok!(dec_res).vm_state_len).to_eq(3_u32)
 
     pause_res = coord.resume!(1_002_800_u64)
     expect(pause_res).to_be_ok_eq(2800_u64)
@@ -481,11 +481,11 @@ describe "LIFE-02: Hitless VMM Live-Upgrade" do
   it "LIVE: transfers real memfd FD across AF_UNIX socketpair via SCM_RIGHTS and reads shared RAM" do
     sp_res = mig.UnixSocketPair.create
     expect(sp_res.ok?).to_be_true
-    mut sp = sp_res.unwrap
+    mut sp = ok!(sp_res)
 
     mfd_res = mig.create_shared_memfd("hyperion-live-upgrade-ram", 4096_u64)
     expect(mfd_res.ok?).to_be_true
-    src_fd = mfd_res.unwrap
+    src_fd = ok!(mfd_res)
 
     # Write magic bytes into source memfd mapping
     src_ptr = kvm_abi.mmap_fd(src_fd, 4096_u64, 0_u64, true, true)
@@ -501,7 +501,7 @@ describe "LIFE-02: Hitless VMM Live-Upgrade" do
 
     recv_res = mig.recv_upgrade_fds!(sp.rx_fd, max_fds: 4_u32)
     expect(recv_res.ok?).to_be_true
-    recv_fds = recv_res.unwrap
+    recv_fds = ok!(recv_res)
     expect(recv_fds.size).to_eq(1_u64)
     dst_fd = recv_fds[0_u64]
     expect(dst_fd >= 0_i32).to_be_true
@@ -529,11 +529,11 @@ describe "LIFE-05: Host-to-Host Live Migration" do
   it "converges Pre-Copy iterative dirty pages and throttles vCPUs on high dirty rate" do
     est_res = mig.estimate_downtime(100_u64, 65536_u64, 1_000_000_000_u64, 50_u64)
     expect(est_res.ok?).to_be_true
-    expect(est_res.unwrap.meets_budget).to_be_true
+    expect(ok!(est_res).meets_budget).to_be_true
 
     eng_res = mig.PreCopyEngine.create(10_000_u64, 100_000_000_u64, max_downtime_ms: 50_u64, convergence_threshold_pages: 128_u64, max_iterations: 8_u32)
     expect(eng_res.ok?).to_be_true
-    mut eng = eng_res.unwrap
+    mut eng = ok!(eng_res)
 
     # Round 1: 4000 newly dirtied (still iterating)
     _ = eng.step_round!(10_000_u64, 4_000_u64)
@@ -552,7 +552,7 @@ describe "LIFE-05: Host-to-Host Live Migration" do
   it "forwards Post-Copy userfaultfd faults urgently and sweeps background pages to completion" do
     pc_res = mig.PostCopyEngine.create(4_u64)
     expect(pc_res.ok?).to_be_true
-    mut pc = pc_res.unwrap
+    mut pc = ok!(pc_res)
 
     expect(pc.request_urgent_fault!(2_u64)).to_be_ok_eq(true)
     expect(pc.request_urgent_fault!(2_u64)).to_be_ok_eq(false)
@@ -580,7 +580,7 @@ describe "LIFE-05: Host-to-Host Live Migration" do
     encoded = mig.encode_storage_frame(frame)
     decoded_res = mig.decode_storage_frame(encoded)
     expect(decoded_res.ok?).to_be_true
-    dec = decoded_res.unwrap
+    dec = ok!(decoded_res)
     expect(dec.disk_id).to_eq(1_u32)
     expect(dec.lba_offset).to_eq(4096_u64)
     expect(dec.seqno).to_eq(9_u64)
@@ -597,7 +597,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
   it "MEM-01: plugs and unplugs virtio-mem blocks with verified alignment" do
     dev_res = mem.VirtioMemDevice.create(0x1_0000_0000_u64, 8_u64 * mem.PAGE_SIZE_2M, 6_u64 * mem.PAGE_SIZE_2M, block_size: mem.PAGE_SIZE_2M)
     expect(dev_res.ok?).to_be_true
-    mut dev = dev_res.unwrap
+    mut dev = ok!(dev_res)
     expect(dev.block_count).to_eq(8_u64)
 
     # Misaligned request rejected
@@ -622,7 +622,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
   it "MEM-02: queues and processes virtio-pmem persistent flush requests" do
     pmem_res = mem.VirtioPmemDevice.create(0x2_0000_0000_u64, 67_108_864_u64, "/var/lib/hyperion/pmem0.img", readonly: false)
     expect(pmem_res.ok?).to_be_true
-    mut pmem = pmem_res.unwrap
+    mut pmem = ok!(pmem_res)
 
     expect(pmem.enqueue_flush!(1_u64, 0_u64, 4096_u64).ok?).to_be_true
     expect(pmem.enqueue_flush!(2_u64, 67_108_864_u64, 4096_u64).err?).to_be_true
@@ -638,7 +638,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
     pmem_path = "/tmp/hyperion_wave_a_pmem_test.img"
     live_pmem_res = mem.VirtioPmemDevice.create(0x2_0000_0000_u64, 8192_u64, pmem_path, readonly: false)
     expect(live_pmem_res.ok?).to_be_true
-    mut live_pmem = live_pmem_res.unwrap
+    mut live_pmem = ok!(live_pmem_res)
     sync_res = live_pmem.flush_backing_file_live!(0_u64, 4096_u64)
     _ = fs.remove_file(pmem_path)
     expect(sync_res).to_be_ok_eq(1_u64)
@@ -663,7 +663,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
     # LIVE madvise(MADV_MERGEABLE) on a real anonymous mmap region
     alloc_res = mem.allocate_hugepage_live(4096_u64, prefer_1g: false)
     expect(alloc_res.ok?).to_be_true
-    mut alloc = alloc_res.unwrap
+    mut alloc = ok!(alloc_res)
     expect(alloc.valid?).to_be_true
     # Overcommit violation must block madvise
     expect(single.apply_madv_mergeable_live!(alloc.ptr, 4096_u64, false, 1000_u64, 1500_u64).err?).to_be_true
@@ -680,7 +680,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
 
     ring_res = mem.DirtyRingBuffer.create(0_u32, ring_entries: 1024_u32)
     expect(ring_res.ok?).to_be_true
-    mut ring = ring_res.unwrap
+    mut ring = ok!(ring_res)
 
     expect(ring.push_dirty_gfn!(0_u32, 10_u64).ok?).to_be_true
     expect(ring.push_dirty_gfn!(0_u32, 25_u64).ok?).to_be_true
@@ -688,7 +688,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
 
     gpas_res = ring.harvest_dirty_gpas!(0x1000_0000_u64, max_batch: 64_u64)
     expect(gpas_res.ok?).to_be_true
-    gpas = gpas_res.unwrap
+    gpas = ok!(gpas_res)
     expect(gpas.size).to_eq(2_u64)
     expect(gpas[0_u64]).to_eq(0x1000_A000_u64)
     expect(gpas[1_u64]).to_eq(0x1001_9000_u64)
@@ -705,7 +705,7 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
 
     plan_res = mem.plan_hugepage_backing(3_u64 * mem.PAGE_SIZE_1G + 4_u64 * mem.PAGE_SIZE_2M, 2_u64, 1024_u64)
     expect(plan_res.ok?).to_be_true
-    plan = plan_res.unwrap
+    plan = ok!(plan_res)
     expect(plan.pages_1g).to_eq(2_u64)
     expect(plan.pages_2m).to_eq(516_u64)
     expect(plan.pages_4k).to_eq(0_u64)
@@ -713,24 +713,24 @@ describe "MEM-01..MEM-05: Advanced Memory & Elasticity" do
 
     pf_res = mem.PrefaultPlanner.create(0_u64, 150_u64 * 1_048_576_u64, batch_bytes: 64_u64 * 1_048_576_u64)
     expect(pf_res.ok?).to_be_true
-    mut pf = pf_res.unwrap
+    mut pf = ok!(pf_res)
 
     b1 = pf.next_batch!
     expect(b1.some?).to_be_true
-    expect(b1.unwrap.length_bytes).to_eq(64_u64 * 1_048_576_u64)
+    expect(some!(b1).length_bytes).to_eq(64_u64 * 1_048_576_u64)
     b2 = pf.next_batch!
     expect(b2.some?).to_be_true
-    expect(b2.unwrap.gpa_start).to_eq(64_u64 * 1_048_576_u64)
+    expect(some!(b2).gpa_start).to_eq(64_u64 * 1_048_576_u64)
     b3 = pf.next_batch!
     expect(b3.some?).to_be_true
-    expect(b3.unwrap.length_bytes).to_eq(22_u64 * 1_048_576_u64)
+    expect(some!(b3).length_bytes).to_eq(22_u64 * 1_048_576_u64)
     expect(pf.done?).to_be_true
     expect(pf.next_batch!.none?).to_be_true
 
     # LIVE mmap(MAP_HUGETLB) with graceful fallback to 4 KiB pages
     hp_res = mem.allocate_hugepage_live(2_u64 * 1_048_576_u64, prefer_1g: false)
     expect(hp_res.ok?).to_be_true
-    mut hp = hp_res.unwrap
+    mut hp = ok!(hp_res)
     expect(hp.valid?).to_be_true
     hp.release!
   end

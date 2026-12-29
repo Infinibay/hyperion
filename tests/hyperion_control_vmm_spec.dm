@@ -176,15 +176,15 @@ describe "control (HyperionCtl 1.0 & VmSpec Schema v1)" do
       expect(srv.active_client_count).to_eq(2_u64)
 
       # Both clients receive HELLO greeting
-      h1 = c1.recv_line!(200_u64).unwrap
-      h2 = c2.recv_line!(200_u64).unwrap
+      h1 = ok!(c1.recv_line!(200_u64))
+      h2 = ok!(c2.recv_line!(200_u64))
       expect(h1).to_contain("\"event\":\"HELLO\"")
       expect(h2).to_contain("\"vm_id\":\"vm-multi\"")
 
       # Broadcast custom event reaches both clients
       srv.broadcast_event!("vm.resumed", "{\"by\":\"spec\"}")
-      e1 = c1.recv_line!(200_u64).unwrap
-      e2 = c2.recv_line!(200_u64).unwrap
+      e1 = ok!(c1.recv_line!(200_u64))
+      e2 = ok!(c2.recv_line!(200_u64))
       expect(e1).to_contain("vm.resumed")
       expect(e2).to_contain("vm.resumed")
 

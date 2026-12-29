@@ -94,8 +94,14 @@ def main
   # --------------------------------------------------------------------------
   # 1. RAW Baseline
   # --------------------------------------------------------------------------
-  _ = ctl_v2.ManagedDiskImage.create(p_raw, ctl_v2.DiskImageFormat::ImgRaw, size_bytes).unwrap
-  mut raw_blk = qcow2.BlockImage.open(p_raw, false).unwrap
+  match ctl_v2.ManagedDiskImage.create(p_raw, ctl_v2.DiskImageFormat::ImgRaw, size_bytes)
+    when Ok(_)  then ()
+    when Err(e) then puts "raw create failed: #{e}"; return 1_i32
+  end
+  mut raw_blk = match qcow2.BlockImage.open(p_raw, false)
+    when Ok(b)  then b
+    when Err(e) then puts "raw open failed: #{e}"; return 1_i32
+  end
 
   t0 = Clock.monotonic_ns
   i = 0_u64
@@ -133,8 +139,14 @@ def main
   # --------------------------------------------------------------------------
   # 2. QCOW2 v3 (Fresh Sparse Allocation + CoW)
   # --------------------------------------------------------------------------
-  _ = ctl_v2.ManagedDiskImage.create(p_qcow, ctl_v2.DiskImageFormat::ImgQcow2, size_bytes).unwrap
-  mut qcow_blk = qcow2.BlockImage.open(p_qcow, false).unwrap
+  match ctl_v2.ManagedDiskImage.create(p_qcow, ctl_v2.DiskImageFormat::ImgQcow2, size_bytes)
+    when Ok(_)  then ()
+    when Err(e) then puts "qcow2 create failed: #{e}"; return 1_i32
+  end
+  mut qcow_blk = match qcow2.BlockImage.open(p_qcow, false)
+    when Ok(b)  then b
+    when Err(e) then puts "qcow2 open failed: #{e}"; return 1_i32
+  end
 
   t0 = Clock.monotonic_ns
   i = 0_u64
@@ -172,7 +184,10 @@ def main
   # --------------------------------------------------------------------------
   # 3. HDI v1 (Direct 1:1 via BlockImage)
   # --------------------------------------------------------------------------
-  mut hdi_img = hdi.HdiImage.create(p_hdi, size_bytes).unwrap
+  mut hdi_img = match hdi.HdiImage.create(p_hdi, size_bytes)
+    when Ok(img) then img
+    when Err(e)  then puts "hdi create failed: #{e}"; return 1_i32
+  end
 
   t0 = Clock.monotonic_ns
   i = 0_u64
@@ -209,8 +224,14 @@ def main
   # --------------------------------------------------------------------------
   # 4. HDI v1 + Live Linux io_uring (SINGLE_ISSUER|DEFER_TASKRUN + FIXED_FILE + Zero-Alloc Batch=16)
   # --------------------------------------------------------------------------
-  mut hdi_u = hdi.HdiImage.create(p_hdi_uring, size_bytes).unwrap
-  mut ring = io_uring.LiveIoUring.setup(64_u32).unwrap
+  mut hdi_u = match hdi.HdiImage.create(p_hdi_uring, size_bytes)
+    when Ok(img) then img
+    when Err(e)  then puts "hdi_uring create failed: #{e}"; return 1_i32
+  end
+  mut ring = match io_uring.LiveIoUring.setup(64_u32)
+    when Ok(r)  then r
+    when Err(e) then puts "io_uring setup failed: #{e}"; return 1_i32
+  end
   fixed_fd = match ring.register_fixed_fd!(hdi_u.data_fd_raw)
     when Ok(idx) then idx
     when Err(_)  then -1_i32
@@ -229,7 +250,10 @@ def main
   i = 0_u64
   while i < seq_iters
     cnt = if (seq_iters - i) < batch then (seq_iters - i) else batch end
-    _ = hdi_u.uring_write_slice!(mut ring, seq_offs, i, cnt, buf64k, fixed_fd).unwrap
+    match hdi_u.uring_write_slice!(mut ring, seq_offs, i, cnt, buf64k, fixed_fd)
+      when Ok(_)  then ()
+      when Err(e) then puts "uring seq write failed: #{e}"; return 1_i32
+    end
     i += cnt
   end
   uring_seq_w_us = (Clock.monotonic_ns - t0) / 1000_u64
@@ -238,7 +262,10 @@ def main
   i = 0_u64
   while i < seq_iters
     cnt = if (seq_iters - i) < batch then (seq_iters - i) else batch end
-    _ = hdi_u.uring_read_slice!(mut ring, seq_offs, i, cnt, mut buf64k, fixed_fd).unwrap
+    match hdi_u.uring_read_slice!(mut ring, seq_offs, i, cnt, mut buf64k, fixed_fd)
+      when Ok(_)  then ()
+      when Err(e) then puts "uring seq read failed: #{e}"; return 1_i32
+    end
     i += cnt
   end
   uring_seq_r_us = (Clock.monotonic_ns - t0) / 1000_u64
@@ -247,7 +274,10 @@ def main
   i = 0_u64
   while i < rand_ops
     cnt = if (rand_ops - i) < batch then (rand_ops - i) else batch end
-    _ = hdi_u.uring_write_slice!(mut ring, rand_offs, i, cnt, buf4k, fixed_fd).unwrap
+    match hdi_u.uring_write_slice!(mut ring, rand_offs, i, cnt, buf4k, fixed_fd)
+      when Ok(_)  then ()
+      when Err(e) then puts "uring rand write failed: #{e}"; return 1_i32
+    end
     i += cnt
   end
   uring_rand_w_us = (Clock.monotonic_ns - t0) / 1000_u64
@@ -256,7 +286,10 @@ def main
   i = 0_u64
   while i < rand_ops
     cnt = if (rand_ops - i) < batch then (rand_ops - i) else batch end
-    _ = hdi_u.uring_read_slice!(mut ring, rand_offs, i, cnt, mut buf4k, fixed_fd).unwrap
+    match hdi_u.uring_read_slice!(mut ring, rand_offs, i, cnt, mut buf4k, fixed_fd)
+      when Ok(_)  then ()
+      when Err(e) then puts "uring rand read failed: #{e}"; return 1_i32
+    end
     i += cnt
   end
   uring_rand_r_us = (Clock.monotonic_ns - t0) / 1000_u64
@@ -268,7 +301,10 @@ def main
   # --------------------------------------------------------------------------
   _ = hdi_img.flush!
   t0 = Clock.monotonic_ns
-  _ = hdi_img.snapshot_to!("bench-snap", p_snap).unwrap
+  match hdi_img.snapshot_to!("bench-snap", p_snap)
+    when Ok(_)  then ()
+    when Err(e) then puts "snapshot_to failed: #{e}"; return 1_i32
+  end
   snap_us = (Clock.monotonic_ns - t0) / 1000_u64
 
   alloc_before = hdi_img.allocated_bytes

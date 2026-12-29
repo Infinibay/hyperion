@@ -70,19 +70,19 @@ describe "Live Linux bzImage & ISO-9660 Boot Loader Execution on /dev/kvm" do
 
     cfg = vmm.VmConfig.new_default("kvm-linux-boot", 1_u32, 64_u64)
     cfg.serial_stdout = false
-    vm = vmm.VirtualMachine.create(take cfg).unwrap
+    vm = ok!(vmm.VirtualMachine.create(take cfg))
 
     cmdline = "console=ttyS0 quiet hyperion=1"
-    boot_res = vm.boot_linux!(k_path, cmdline, i_path).unwrap
+    boot_res = ok!(vm.boot_linux!(k_path, cmdline, i_path))
     expect(boot_res.boot_params_gpa).to_eq(boot.BOOT_PARAMS_GPA)
     expect(boot_res.cmdline_gpa).to_eq(boot.CMDLINE_GPA)
     expect(boot_res.protocol_version.to_u64).to_eq(0x020F_u64)
     expect(boot_res.initrd_size).to_eq(initrd_text.bytesize)
     expect(boot_res.initrd_gpa >= 0x0100_0000_u64).to_be_true
 
-    cmd_ram = vm.mem.read_bytes(boot.CMDLINE_GPA, cmdline.bytesize).unwrap
+    cmd_ram = ok!(vm.mem.read_bytes(boot.CMDLINE_GPA, cmdline.bytesize))
     expect(helpers.arr_to_str(cmd_ram)).to_eq(cmdline)
-    initrd_ram = vm.mem.read_bytes(boot_res.initrd_gpa, initrd_text.bytesize).unwrap
+    initrd_ram = ok!(vm.mem.read_bytes(boot_res.initrd_gpa, initrd_text.bytesize))
     expect(helpers.arr_to_str(initrd_ram)).to_eq(initrd_text)
 
     st = match vm.run_loop!(256_u64)

@@ -114,10 +114,10 @@ def test_snapshot!
 
   # Save / load file roundtrip
   snap_path = "/tmp/hyperion_lifecycle_test.hsnap"
-  _ = fs.remove(snap_path)
+  _ = fs.remove_file(snap_path)
   assert(vm_snap.save_to_file!(snap_path).ok?)
   assert(snap.load_snapshot_from_file(snap_path).ok?)
-  _ = fs.remove(snap_path)
+  _ = fs.remove_file(snap_path)
 
   # UffdFaultTracker + LiveUffdFork (live CoW parent/child isolation!)
   mut tracker = match snap.UffdFaultTracker.create(0x10000_u64, 16384_u64)
@@ -385,7 +385,7 @@ def test_mem_elastic!
 
   # VirtioPmemDevice queue + live file flush
   pmem_file = "/tmp/hyperion_pmem_test.img"
-  _ = fs.remove(pmem_file)
+  _ = fs.remove_file(pmem_file)
   mut pmem = match elastic.VirtioPmemDevice.create(0x2_0000_0000_u64, 8192_u64, pmem_file, false)
     when Ok(p) then p
     when Err(_) then assert(false); return
@@ -399,7 +399,7 @@ def test_mem_elastic!
       eputs("flush_backing_file_live! err: #{e}")
       assert(false)
   end
-  _ = fs.remove(pmem_file)
+  _ = fs.remove_file(pmem_file)
 
   # KsmPolicyGuard: strict multi-tenant & confidential TEE deny KSM; single-tenant opt-in allows
   mut ksm_strict = elastic.KsmPolicyGuard.create(elastic.TenantIsolationMode::MultiTenantStrict, true, 125_u32)
@@ -508,8 +508,8 @@ def test_ctl_v2_comprehensive!
   # ManagedDiskImage lifecycle (Raw create -> resize -> convert to Qcow2 -> snapshot -> check -> compact)
   raw_p = "/tmp/hyperion_ctlv2_raw.img"
   qcow_p = "/tmp/hyperion_ctlv2_conv.qcow2"
-  _ = fs.remove(raw_p)
-  _ = fs.remove(qcow_p)
+  _ = fs.remove_file(raw_p)
+  _ = fs.remove_file(qcow_p)
   mut raw_img = match ctl.ManagedDiskImage.create(raw_p, ctl.DiskImageFormat::ImgRaw, 131_072_u64)
     when Ok(img) then img
     when Err(e)
@@ -531,8 +531,8 @@ def test_ctl_v2_comprehensive!
   assert(rep.ok)
   _ = q_img.compact!
   assert(ctl.ManagedDiskImage.open(qcow_p).ok?)
-  _ = fs.remove(raw_p)
-  _ = fs.remove(qcow_p)
+  _ = fs.remove_file(raw_p)
+  _ = fs.remove_file(qcow_p)
 
   # LibHyperionRuntime C ABI handle lifecycle
   mut rt = ctl.LibHyperionRuntime.create(8_u32)

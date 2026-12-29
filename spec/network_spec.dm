@@ -356,7 +356,7 @@ describe "NET-01: Programmable L7 Firewall Sidecar (net_firewall.dm)" do
       hello = build_tls_client_hello("api.github.com")
       sni = fw.extract_tls_sni(hello)
       expect(sni.some?).to_be_true
-      expect(sni.unwrap).to_eq("api.github.com")
+      expect(some!(sni)).to_eq("api.github.com")
 
       # Truncated payload must return None without OOB
       mut trunc = Array[UInt8].new
@@ -439,7 +439,7 @@ describe "NET-02: VhostUserNet Multi-Queue, Toeplitz RSS & Offloads (net_advance
     expect(net_adv.vhost_net_tx_queue_index(15_u16)).to_eq(31_u16)
     expect(net_adv.vhost_net_ctrl_queue_index(16_u16)).to_eq(32_u16)
 
-    mut vnet = net_adv.VhostUserNet.create("/run/hyperion/vhost-net.sock", 16_u16, true).unwrap
+    mut vnet = ok!(net_adv.VhostUserNet.create("/run/hyperion/vhost-net.sock", 16_u16, true))
     expect(vnet.total_queues).to_eq(33_u16)
     expect(vnet.offloads.host_tso4).to_be_true
     expect(vnet.offloads.host_uso).to_be_true
@@ -465,7 +465,7 @@ end
 #[cfg(test)]
 describe "NET-03: Rootless passt/gvproxy Framing (net_advanced.dm)" do
   it "frames 4-byte BE headers with zero CAP_NET_ADMIN and handles split & coalesced stream reads" do
-    mut backend = net_adv.RootlessNetBackend.create("/tmp/passt.sock", net_adv.RootlessBackendMode::PasstStream, 1500_u32).unwrap
+    mut backend = ok!(net_adv.RootlessNetBackend.create("/tmp/passt.sock", net_adv.RootlessBackendMode::PasstStream, 1500_u32))
     expect(backend.requires_cap_net_admin?).to_be_false
 
     # Build two valid 64-byte Ethernet frames
@@ -478,8 +478,8 @@ describe "NET-03: Rootless passt/gvproxy Framing (net_advanced.dm)" do
       i += 1_u64
     end
 
-    w1 = backend.encode_tx_frame!(f1).unwrap
-    w2 = backend.encode_tx_frame!(f2).unwrap
+    w1 = ok!(backend.encode_tx_frame!(f1))
+    w2 = ok!(backend.encode_tx_frame!(f2))
     expect(w1.size).to_eq(68_u64)
     expect(read_u32_be(w1, 0_u64)).to_eq(64_u32)
 
@@ -496,11 +496,11 @@ describe "NET-03: Rootless passt/gvproxy Framing (net_advanced.dm)" do
       j += 1_u64
     end
 
-    expect(backend.feed_rx_stream!(part1).unwrap).to_eq(0_u64)
-    expect(backend.feed_rx_stream!(part2).unwrap).to_eq(2_u64)
+    expect(ok!(backend.feed_rx_stream!(part1))).to_eq(0_u64)
+    expect(ok!(backend.feed_rx_stream!(part2))).to_eq(2_u64)
 
-    rx1 = backend.pop_rx_frame!.unwrap
-    rx2 = backend.pop_rx_frame!.unwrap
+    rx1 = some!(backend.pop_rx_frame!)
+    rx2 = some!(backend.pop_rx_frame!)
     expect(rx1.size).to_eq(64_u64)
     expect(rx1[0_u64]).to_eq(0x11_u8)
     expect(rx2[0_u64]).to_eq(0x22_u8)
@@ -515,7 +515,7 @@ describe "NET-04: AF_XDP UMEM Allocator & 4-Ring State Machine (net_advanced.dm)
   it "allocates/frees UMEM frames safely and drives Fill/RX/TX/Completion rings across wrap-around" do
     xsk_res = net_adv.AfXdpSocket.create("eth0", 0_u32, 16_u32, 4_u32, 4096_u32, true)
     expect(xsk_res.ok?).to_be_true
-    mut xsk = xsk_res.unwrap
+    mut xsk = ok!(xsk_res)
     expect(xsk.umem.free_frames).to_eq(16_u64)
 
     # Refill Fill ring (capacity 4)
@@ -534,9 +534,10 @@ describe "NET-04: AF_XDP UMEM Allocator & 4-Ring State Machine (net_advanced.dm)
     expect(o2.some?).to_be_true
     expect(o3.some?).to_be_true
     if o1.some? && o2.some? && o3.some?
-      d1 = o1.unwrap
-      d2 = o2.unwrap
-      d3 = o3.unwrap
+      z = net_adv.XdpDesc.new(addr: 0_u64, len: 0_u32, options: 0_u32)
+      d1 = o1.unwrap_or(z)
+      d2 = o2.unwrap_or(z)
+      d3 = o3.unwrap_or(z)
       expect(d1.addr).to_eq(0_u64)
       expect(d2.addr).to_eq(4096_u64)
       expect(d3.addr).to_eq(8192_u64)
@@ -578,11 +579,11 @@ describe "NET-05: NIC Hotplug, 802.1Q VLAN, Token-Bucket QoS & SPAN (net_advance
 
     # IEEE 802.1Q VLAN tag & strip round-trip + filter
     base_eth = [0xAA_u8, 0xBB_u8, 0xCC_u8, 0xDD_u8, 0xEE_u8, 0xFF_u8, 0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8, 0x55_u8, 0x66_u8, 0x08_u8, 0x00_u8, 0x45_u8, 0x00_u8]
-    tagged = net_adv.vlan_tag_frame(base_eth, 5_u8, true, 402_u16).unwrap
+    tagged = ok!(net_adv.vlan_tag_frame(base_eth, 5_u8, true, 402_u16))
     expect(tagged.size).to_eq(base_eth.size + 4_u64)
     expect(read_u16_be(tagged, 12_u64)).to_eq(0x8100_u16)
 
-    stripped = net_adv.vlan_strip_frame(tagged).unwrap
+    stripped = some!(net_adv.vlan_strip_frame(tagged))
     expect(stripped.vid).to_eq(402_u16)
     expect(stripped.pcp).to_eq(5_u8)
     expect(stripped.dei).to_be_true
@@ -721,7 +722,7 @@ describe "TRAP-02: Optional Embedded User-Mode SLiRP Stack (slirp.dm)" do
       when _ then assert(false)
     end
 
-    inbound = stack.nat.lookup_inbound!(slirp.NatProto::Tcp, ext_port, 20_000_000_000_u64).unwrap
+    inbound = some!(stack.nat.lookup_inbound!(slirp.NatProto::Tcp, ext_port, 20_000_000_000_u64))
     expect(inbound.guest_port).to_eq(51234_u16)
     expect(inbound.rx_packets).to_eq(1_u64)
 
@@ -734,12 +735,12 @@ end
 #[cfg(test)]
 describe "WAVE-A LIVE: Real Linux AF_UNIX socketpair Packet Pumps (NET-01, NET-03, TRAP-02)" do
   it "transports 4-byte BE length-prefixed Ethernet frames over real kernel AF_UNIX socketpair" do
-    (peer_a, peer_b) = net_adv.LiveRootlessSocket.socketpair(1500_u32).unwrap
+    (peer_a, peer_b) = ok!(net_adv.LiveRootlessSocket.socketpair(1500_u32))
     expect(peer_a.valid?).to_be_true
     expect(peer_b.valid?).to_be_true
 
     # Empty non-blocking read returns None (EAGAIN)
-    expect(peer_b.recv_frame!.unwrap.none?).to_be_true
+    expect(ok!(peer_b.recv_frame!).none?).to_be_true
 
     # Send 2 back-to-back Ethernet frames over real kernel socketpair
     mut f1 = Array[UInt8].new
@@ -750,11 +751,11 @@ describe "WAVE-A LIVE: Real Linux AF_UNIX socketpair Packet Pumps (NET-01, NET-0
       f2.push!(0x5A_u8)
       i += 1_u64
     end
-    expect(peer_a.send_frame!(f1).unwrap).to_eq(60_u64)
-    expect(peer_a.send_frame!(f2).unwrap).to_eq(60_u64)
+    expect(ok!(peer_a.send_frame!(f1))).to_eq(60_u64)
+    expect(ok!(peer_a.send_frame!(f2))).to_eq(60_u64)
 
-    r1 = peer_b.recv_frame!.unwrap.unwrap
-    r2 = peer_b.recv_frame!.unwrap.unwrap
+    r1 = some!(ok!(peer_b.recv_frame!))
+    r2 = some!(ok!(peer_b.recv_frame!))
     expect(r1.size).to_eq(60_u64)
     expect(r1[0_u64]).to_eq(0xA5_u8)
     expect(r2.size).to_eq(60_u64)
@@ -765,8 +766,8 @@ describe "WAVE-A LIVE: Real Linux AF_UNIX socketpair Packet Pumps (NET-01, NET-0
   end
 
   it "pumps real TLS, IMDS, RFC1918, and HTTP mock Ethernet frames through L7FirewallEngine over AF_UNIX socketpairs" do
-    (guest_end, fw_guest_end) = net_adv.LiveRootlessSocket.socketpair(1500_u32).unwrap
-    (fw_up_end, upstream_end) = net_adv.LiveRootlessSocket.socketpair(1500_u32).unwrap
+    (guest_end, fw_guest_end) = ok!(net_adv.LiveRootlessSocket.socketpair(1500_u32))
+    (fw_up_end, upstream_end) = ok!(net_adv.LiveRootlessSocket.socketpair(1500_u32))
 
     mut engine = fw.L7FirewallEngine.create(
       default_policy: fw.DefaultPolicy::DefaultDeny,
@@ -792,47 +793,47 @@ describe "WAVE-A LIVE: Real Linux AF_UNIX socketpair Packet Pumps (NET-01, NET-0
 
     # 1. Allowed TLS SNI -> forwarded to real upstream AF_UNIX peer
     gh_frame = build_eth_ipv4_tcp_frame(guest_ip, gh_ip, 40001_u16, 443_u16, build_tls_client_hello("api.github.com"))
-    _ = guest_end.send_frame!(gh_frame).unwrap
-    match engine.pump_once!(mut fw_guest_end, mut fw_up_end, 1000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(gh_frame))
+    match ok!(engine.pump_once!(mut fw_guest_end, mut fw_up_end, 1000_u64))
       when fw.FirewallPumpOutcome::Forwarded(rule_id, nbytes)
         expect(rule_id).to_eq("allow-gh")
         expect(nbytes).to_eq(gh_frame.size)
       when _ then assert(false)
     end
-    up_rx = upstream_end.recv_frame!.unwrap.unwrap
+    up_rx = some!(ok!(upstream_end.recv_frame!))
     expect(up_rx.size).to_eq(gh_frame.size)
 
     # 2. IMDS blocked -> zero bytes arrive at upstream peer
     imds_frame = build_eth_ipv4_tcp_frame(guest_ip, imds_ip, 40002_u16, 80_u16, str_bytes("GET /latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n"))
-    _ = guest_end.send_frame!(imds_frame).unwrap
-    match engine.pump_once!(mut fw_guest_end, mut fw_up_end, 2000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(imds_frame))
+    match ok!(engine.pump_once!(mut fw_guest_end, mut fw_up_end, 2000_u64))
       when fw.FirewallPumpOutcome::Blocked(rule_id, _)
         expect(rule_id).to_eq("builtin:block_metadata")
       when _ then assert(false)
     end
-    expect(upstream_end.recv_frame!.unwrap.none?).to_be_true
+    expect(ok!(upstream_end.recv_frame!).none?).to_be_true
 
     # 3. RFC1918 blocked -> zero bytes arrive at upstream peer
     priv_frame = build_eth_ipv4_tcp_frame(guest_ip, rfc1918_ip, 40003_u16, 443_u16, build_tls_client_hello("internal.corp"))
-    _ = guest_end.send_frame!(priv_frame).unwrap
-    match engine.pump_once!(mut fw_guest_end, mut fw_up_end, 3000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(priv_frame))
+    match ok!(engine.pump_once!(mut fw_guest_end, mut fw_up_end, 3000_u64))
       when fw.FirewallPumpOutcome::Blocked(rule_id, _)
         expect(rule_id).to_eq("builtin:block_rfc1918")
       when _ then assert(false)
     end
-    expect(upstream_end.recv_frame!.unwrap.none?).to_be_true
+    expect(ok!(upstream_end.recv_frame!).none?).to_be_true
 
     # 4. Deterministic HTTP mock -> reply Ethernet/IPv4/TCP frame written back to guest over real AF_UNIX socket
     mock_req = build_eth_ipv4_tcp_frame(guest_ip, pub_ip, 40004_u16, 80_u16, str_bytes("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n{}"))
-    _ = guest_end.send_frame!(mock_req).unwrap
-    match engine.pump_once!(mut fw_guest_end, mut fw_up_end, 4000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(mock_req))
+    match ok!(engine.pump_once!(mut fw_guest_end, mut fw_up_end, 4000_u64))
       when fw.FirewallPumpOutcome::MockReplied(rule_id, status, _)
         expect(rule_id).to_eq("mock-llm")
         expect(status).to_eq(200_u16)
       when _ then assert(false)
     end
     # Guest reads the synthetic HTTP/1.1 200 JSON reply frame directly from its kernel socket!
-    guest_reply = guest_end.recv_frame!.unwrap.unwrap
+    guest_reply = some!(ok!(guest_end.recv_frame!))
     expect(guest_reply.size > 54_u64).to_be_true
     mut reply_text = String.new
     ri = 54_u64
@@ -842,53 +843,53 @@ describe "WAVE-A LIVE: Real Linux AF_UNIX socketpair Packet Pumps (NET-01, NET-0
     end
     expect(reply_text).to_include("HTTP/1.1 200 OK")
     expect(reply_text).to_include("{\"live_socket\":true}")
-    expect(upstream_end.recv_frame!.unwrap.none?).to_be_true
+    expect(ok!(upstream_end.recv_frame!).none?).to_be_true
   end
 
   it "pumps real ARP, ICMP Echo, DHCP DISCOVER->OFFER, and DNS A-query frames through SlirpStack over AF_UNIX socketpair" do
-    (guest_end, slirp_end) = net_adv.LiveRootlessSocket.socketpair(1500_u32).unwrap
+    (guest_end, slirp_end) = ok!(net_adv.LiveRootlessSocket.socketpair(1500_u32))
     mut stack = slirp.SlirpStack.create
     stack.add_dns_record!("api.infinibay.internal", 0xC633_640A_u32)
     guest_mac = [0x52_u8, 0x54_u8, 0x00_u8, 0xCA_u8, 0xFE_u8, 0x01_u8]
 
     # 1. Live ARP over AF_UNIX
-    _ = guest_end.send_frame!(build_arp_request(guest_mac, slirp.SLIRP_GUEST_IP, slirp.SLIRP_GATEWAY_IP)).unwrap
-    match stack.pump_once!(mut slirp_end, 1000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(build_arp_request(guest_mac, slirp.SLIRP_GUEST_IP, slirp.SLIRP_GATEWAY_IP)))
+    match ok!(stack.pump_once!(mut slirp_end, 1000_u64))
       when slirp.SlirpPumpOutcome::Replied(n) then expect(n >= 42_u64).to_be_true
       when _ then assert(false)
     end
-    arp_rep = guest_end.recv_frame!.unwrap.unwrap
+    arp_rep = some!(ok!(guest_end.recv_frame!))
     expect(read_u16_be(arp_rep, 20_u64)).to_eq(slirp.ARP_OP_REPLY)
     expect(read_u32_be(arp_rep, 28_u64)).to_eq(slirp.SLIRP_GATEWAY_IP)
 
     # 2. Live ICMP Echo over AF_UNIX
-    _ = guest_end.send_frame!(build_icmp_echo_request(guest_mac, slirp.SLIRP_GUEST_IP, slirp.SLIRP_GATEWAY_IP, 99_u16)).unwrap
-    match stack.pump_once!(mut slirp_end, 2000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(build_icmp_echo_request(guest_mac, slirp.SLIRP_GUEST_IP, slirp.SLIRP_GATEWAY_IP, 99_u16)))
+    match ok!(stack.pump_once!(mut slirp_end, 2000_u64))
       when slirp.SlirpPumpOutcome::Replied(_) then nil
       when _ then assert(false)
     end
-    icmp_rep = guest_end.recv_frame!.unwrap.unwrap
+    icmp_rep = some!(ok!(guest_end.recv_frame!))
     expect(slirp.verify_ipv4_checksum?(icmp_rep, 14_u64, 20_u64)).to_be_true
     expect(icmp_rep[34_u64]).to_eq(slirp.ICMP_ECHO_REPLY)
     expect(slirp.internet_checksum(icmp_rep, 34_u64, icmp_rep.size - 34_u64)).to_eq(0_u16)
 
     # 3. Live DHCP DISCOVER -> OFFER over AF_UNIX
-    _ = guest_end.send_frame!(build_dhcp_frame(guest_mac, 0x5566_7788_u32, slirp.DHCP_MSG_DISCOVER)).unwrap
-    match stack.pump_once!(mut slirp_end, 3000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(build_dhcp_frame(guest_mac, 0x5566_7788_u32, slirp.DHCP_MSG_DISCOVER)))
+    match ok!(stack.pump_once!(mut slirp_end, 3000_u64))
       when slirp.SlirpPumpOutcome::Replied(_) then nil
       when _ then assert(false)
     end
-    dhcp_offer = guest_end.recv_frame!.unwrap.unwrap
+    dhcp_offer = some!(ok!(guest_end.recv_frame!))
     expect(slirp.verify_ipv4_checksum?(dhcp_offer, 14_u64, 20_u64)).to_be_true
     expect(read_u32_be(dhcp_offer, 58_u64)).to_eq(slirp.SLIRP_GUEST_IP)
 
     # 4. Live DNS A-query over AF_UNIX
-    _ = guest_end.send_frame!(build_dns_query_frame(guest_mac, 0x4321_u16, ["api".to_string, "infinibay".to_string, "internal".to_string])).unwrap
-    match stack.pump_once!(mut slirp_end, 4000_u64).unwrap
+    _ = ok!(guest_end.send_frame!(build_dns_query_frame(guest_mac, 0x4321_u16, ["api".to_string, "infinibay".to_string, "internal".to_string])))
+    match ok!(stack.pump_once!(mut slirp_end, 4000_u64))
       when slirp.SlirpPumpOutcome::Replied(_) then nil
       when _ then assert(false)
     end
-    dns_rep = guest_end.recv_frame!.unwrap.unwrap
+    dns_rep = some!(ok!(guest_end.recv_frame!))
     expect(slirp.verify_ipv4_checksum?(dns_rep, 14_u64, 20_u64)).to_be_true
     expect(read_u16_be(dns_rep, 42_u64)).to_eq(0x4321_u16)
     expect(read_u32_be(dns_rep, dns_rep.size - 4_u64)).to_eq(0xC633_640A_u32)

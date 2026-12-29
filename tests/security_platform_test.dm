@@ -588,11 +588,11 @@ def test_debug_trace_subsystems_and_main!
   assert(subs.verify_subsystems_linkage.ok?)
 
   tmp_img = "/tmp/hyperion_subs_dispatch_test.raw"
-  _ = fs.remove(tmp_img)
+  _ = fs.remove_file(tmp_img)
   assert(subs.dispatch_img_command("create", tmp_img, "raw", 1_u64, "").ok?)
   assert(subs.dispatch_img_command("info", tmp_img, "raw", 0_u64, "").ok?)
   assert(subs.dispatch_img_command("check", tmp_img, "raw", 0_u64, "").ok?)
-  _ = fs.remove(tmp_img)
+  _ = fs.remove_file(tmp_img)
   puts("  [ok] subsystems (inventory, probe report, linkage verification, dispatch_img_command)")
 
   # main.dm CLI (via compiled build/hyperion if present)

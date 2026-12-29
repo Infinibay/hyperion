@@ -26,10 +26,10 @@ describe "TRAP-01: i440FX + PIIX3 Chipset & SeaBIOS Legacy ROM Loader" do
     raw = Array[UInt8].new
     raw.resize!(131072_u64) # 128 KiB -> loaded at 0xE0000..0xFFFFF
     raw[131072_u64 - 16_u64] = 0xEA_u8 # Far jump at reset vector 0xFFFF0
-    bios = leg.SeaBiosImage.load(raw).unwrap
+    bios = ok!(leg.SeaBiosImage.load(raw))
     expect(bios.load_base).to_eq(0x000E_0000_u64)
     expect(bios.has_reset_jump).to_be_true
-    expect(bios.read_byte(0x000F_FFF0_u64).unwrap).to_eq(0xEA_u8)
+    expect(some!(bios.read_byte(0x000F_FFF0_u64))).to_eq(0xEA_u8)
 
     bad = Array[UInt8].new
     bad.resize!(1024_u64)
@@ -41,8 +41,8 @@ end
 describe "TRAP-01: 82077AA Floppy Disk Controller (VENOM-Immune)" do
   it "handles FDC VERSION/RECALIBRATE/SENSE_INT, CHS->LBA math, and blocks VENOM FIFO overflows" do
     mut fdc = leg.FloppyController.create_144m
-    expect(fdc.chs_to_lba(0_u64, 0_u64, 1_u64).unwrap).to_eq(0_u64)
-    expect(fdc.chs_to_lba(1_u64, 1_u64, 18_u64).unwrap).to_eq(71_u64)
+    expect(ok!(fdc.chs_to_lba(0_u64, 0_u64, 1_u64))).to_eq(0_u64)
+    expect(ok!(fdc.chs_to_lba(1_u64, 1_u64, 18_u64))).to_eq(71_u64)
     expect(fdc.chs_to_lba(80_u64, 0_u64, 1_u64).err?).to_be_true
 
     # VERSION command -> 0x90 (82077AA)
@@ -145,7 +145,7 @@ describe "TRAP-01: Intel e1000 NIC, AC97 Audio & UHCI USB 1.1" do
       leg.UhciTd.new(link_idx: 1_i32, active: true, pid: 0x2D_u8, max_len: 8_u16),
       leg.UhciTd.new(link_idx: -1_i32, active: true, pid: 0x69_u8, max_len: 64_u16)
     ]
-    expect(uhci.execute_frame_chain!(tds, 0_i32).unwrap).to_eq(2_u64)
+    expect(ok!(uhci.execute_frame_chain!(tds, 0_i32))).to_eq(2_u64)
     expect(uhci.tds_executed).to_eq(2_u64)
     expect(uhci.frnum).to_eq(1_u16)
 

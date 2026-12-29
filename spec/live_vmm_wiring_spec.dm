@@ -51,13 +51,13 @@ describe "Wave B: Live /dev/kvm VMM Runtime Wiring" do
   it "records real KVM exits, captures guest serial in BootRingBuffer, publishes live HyperBus memfd telemetry, and saves/reloads real VM snapshots" do
     cfg = vmm.VmConfig.new_default("live-wiring-vm", 1_u32, 32_u64)
     cfg.with_hyperbus!(true)
-    vm = vmm.VirtualMachine.create(take cfg).unwrap
+    vm = ok!(vmm.VirtualMachine.create(take cfg))
 
     # 1. Verify live kernel memfd HyperBus region is allocated and mapped
     expect(vm.hbus_active?).to_be_true
     hfd = vm.hbus_raw_fd
     expect(hfd >= 0_i32).to_be_true
-    hlayout = vm.hbus_layout.unwrap
+    hlayout = some!(vm.hbus_layout)
 
     # 2. Load 16-bit real-mode guest into GPA 0x1000 and run live on /dev/kvm
     guest_msg = "HYPERION-WAVE-B-OK\n"
@@ -76,12 +76,12 @@ describe "Wave B: Live /dev/kvm VMM Runtime Wiring" do
     expect(vm.boot_ring.snapshot_string).to_eq(guest_msg)
 
     # 5. Publish live telemetry & verify zero-copy visibility across a SECOND `attach_fd` mmap of the same kernel memfd!
-    pub_seq = vm.publish_live_telemetry!.unwrap
+    pub_seq = ok!(vm.publish_live_telemetry!)
     expect(pub_seq >= 4_u64).to_be_true
 
-    peer = hbus.LiveHBusRegion.attach_fd(hfd, hlayout, hbus.HBUS_CAP_CONTROL, 128_u64).unwrap
+    peer = ok!(hbus.LiveHBusRegion.attach_fd(hfd, hlayout, hbus.HBUS_CAP_CONTROL, 128_u64))
     expect(peer.base_addr != vm.hbus_regions[0].base_addr).to_be_true
-    peer_snap = peer.read_telemetry_consistent.unwrap
+    peer_snap = ok!(peer.read_telemetry_consistent)
     expect(peer_snap.seq).to_eq(pub_seq)
     expect(peer_snap.guest_uptime_ns).to_eq(vm.stats.exits_total)
     expect(peer_snap.guest_free_mem_kb).to_eq(32_u64 * 1024_u64)
@@ -101,12 +101,13 @@ describe "Wave B: Live /dev/kvm VMM Runtime Wiring" do
 
     snap_path = "/tmp/hyperion_live_wiring_snap.hsnp"
     _ = fs.remove_file(snap_path)
+    _ = control.handle_hyperionctl_json!(mut vm, "{\"id\":\"p1\",\"op\":\"vm.pause\"}")
     r_snap = control.handle_hyperionctl_json!(mut vm, "{\"id\":\"s1\",\"op\":\"vm.snapshot\",\"snap_id\":\"live-s1\",\"path\":\"#{snap_path}\"}")
     expect(has_substr?(r_snap, "\"ok\":true")).to_be_true
     expect(fs.exists?(snap_path)).to_be_true
 
     # Reload snapshot from disk and verify live /dev/kvm vCPU state & device ring buffer survived losslessly
-    loaded = snap.load_snapshot_from_file(snap_path).unwrap
+    loaded = ok!(snap.load_snapshot_from_file(snap_path))
     expect(loaded.vcpus.size).to_eq(1_u64)
     expect(loaded.vcpus[0].rip > 0_u64).to_be_true
     expect(loaded.devices.find("serial-boot-ring").some?).to_be_true
@@ -127,7 +128,7 @@ describe "Wave B: Live /dev/kvm VMM Runtime Wiring" do
     expect(fs.exists?(img_path)).to_be_true
 
     # Verify real QCOW2 magic bytes (`QFI\xfb`) on disk
-    raw = fs.read_bytes(img_path).unwrap
+    raw = ok!(fs.read_bytes(img_path))
     expect(raw.size >= 104_u64).to_be_true
     expect(raw[0]).to_eq(0x51_u8) # 'Q'
     expect(raw[1]).to_eq(0x46_u8) # 'F'
@@ -136,7 +137,7 @@ describe "Wave B: Live /dev/kvm VMM Runtime Wiring" do
 
     # `info` and `check` read the real file cleanly
     expect(subs.dispatch_img_command("info", img_path).ok?).to_be_true
-    chk = subs.dispatch_img_command("check", img_path).unwrap
+    chk = ok!(subs.dispatch_img_command("check", img_path))
     expect(has_substr?(chk, "\"ok\":true")).to_be_true
 
     _ = fs.remove_file(img_path)

@@ -862,8 +862,8 @@ def test_hdi_comprehensive!
   # Full HdiImage lifecycle
   meta_path = "/tmp/hyperion_storage_test_hdi.hdi"
   data_path = hdi.data_path_for(meta_path)
-  _ = fs.remove(meta_path)
-  _ = fs.remove(data_path)
+  _ = fs.remove_file(meta_path)
+  _ = fs.remove_file(data_path)
 
   mut img = match hdi.HdiImage.create(meta_path, 524_288_u64, "", 4096_u32, 65536_u32)
     when Ok(i) then i
@@ -911,8 +911,8 @@ def test_hdi_comprehensive!
   assert(rep.ok)
   test.eq!(rep.logical_size, 524_288_u64)
 
-  _ = fs.remove(meta_path)
-  _ = fs.remove(data_path)
+  _ = fs.remove_file(meta_path)
+  _ = fs.remove_file(data_path)
   puts("  [ok] hdi (verified kernels, SIMD zero detect, full lifecycle I/O/CBT/compact/check/info_json)")
 end
 

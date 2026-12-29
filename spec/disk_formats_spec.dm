@@ -141,17 +141,17 @@ describe "TRAP-04: VMDK Sparse Extent Parser & L1/L2 Translator" do
     gts = Array[Array[UInt32]].new
     gts.push!(gt0)
 
-    img = df.VmdkImage.open(hdr_bytes, gd, gts, Array[String].new, Array[String].new).unwrap
+    img = ok!(df.VmdkImage.open(hdr_bytes, gd, gts, Array[String].new, Array[String].new))
     expect(img.virtual_size).to_eq(16384_u64 * 512_u64)
 
     # LBA 5 is inside grain 0 -> host sector 256 + 5 = 261 -> byte 261 * 512
-    match img.translate_lba(5_u64).unwrap
+    match ok!(img.translate_lba(5_u64))
       when df.BlockMapping::Mapped(off) then expect(off).to_eq(261_u64 * 512_u64)
       when df.BlockMapping::ZeroUnallocated then expect(0_u64).to_eq(1_u64)
     end
 
     # LBA 130 is inside grain 1 (unallocated) -> ZeroUnallocated
-    match img.translate_lba(130_u64).unwrap
+    match ok!(img.translate_lba(130_u64))
       when df.BlockMapping::ZeroUnallocated then expect(true).to_eq(true)
       when df.BlockMapping::Mapped(_) then expect(true).to_eq(false)
     end
@@ -194,7 +194,7 @@ describe "TRAP-04: VMDK Sparse Extent Parser & L1/L2 Translator" do
     # Explicit allowlist permits clean relative parent
     allow = Array[String].new
     allow.push!("base-os.vmdk".to_string)
-    img = df.VmdkImage.open(hdr_bytes, Array[UInt32].new, Array[Array[UInt32]].new, desc, allow).unwrap
+    img = ok!(df.VmdkImage.open(hdr_bytes, Array[UInt32].new, Array[Array[UInt32]].new, desc, allow))
     expect(img.backing_file).to_eq(Some("base-os.vmdk".to_string))
 
     # Corrupt magic fails closed
@@ -231,14 +231,14 @@ describe "TRAP-04: VHDX Parser, Region/Metadata Validation & BAT Translator" do
     # Block 1: NOT_PRESENT (0)
     bat.push!(df.VHDX_BAT_NOT_PRESENT)
 
-    img = df.VhdxImage.open(fh, rh, rs, ms, meta, bat, Array[String].new).unwrap
+    img = ok!(df.VhdxImage.open(fh, rh, rs, ms, meta, bat, Array[String].new))
 
-    match img.translate_offset(4096_u64).unwrap
+    match ok!(img.translate_offset(4096_u64))
       when df.BlockMapping::Mapped(off) then expect(off).to_eq(4_u64 * 1_048_576_u64 + 4096_u64)
       when df.BlockMapping::ZeroUnallocated then expect(0_u64).to_eq(1_u64)
     end
 
-    match img.translate_offset(2_097_152_u64 + 512_u64).unwrap
+    match ok!(img.translate_offset(2_097_152_u64 + 512_u64))
       when df.BlockMapping::ZeroUnallocated then expect(true).to_eq(true)
       when df.BlockMapping::Mapped(_) then expect(true).to_eq(false)
     end
@@ -296,19 +296,19 @@ describe "TRAP-04: VDI Parser & Block Map Translator" do
     bmap.push!(df.VDI_BLOCK_ZERO)  # block 2 -> zero
     bmap.push!(99_u32)             # block 3 -> corrupt OOB entry
 
-    img = df.VdiImage.open(hdr_bytes, bmap).unwrap
+    img = ok!(df.VdiImage.open(hdr_bytes, bmap))
 
-    match img.translate_offset(1024_u64).unwrap
+    match ok!(img.translate_offset(1024_u64))
       when df.BlockMapping::Mapped(off) then expect(off).to_eq(8192_u64 + 1024_u64)
       when df.BlockMapping::ZeroUnallocated then expect(0_u64).to_eq(1_u64)
     end
 
-    match img.translate_offset(1_048_576_u64).unwrap
+    match ok!(img.translate_offset(1_048_576_u64))
       when df.BlockMapping::ZeroUnallocated then expect(true).to_eq(true)
       when df.BlockMapping::Mapped(_) then expect(true).to_eq(false)
     end
 
-    match img.translate_offset(2_097_152_u64).unwrap
+    match ok!(img.translate_offset(2_097_152_u64))
       when df.BlockMapping::ZeroUnallocated then expect(true).to_eq(true)
       when df.BlockMapping::Mapped(_) then expect(true).to_eq(false)
     end
@@ -346,17 +346,17 @@ describe "TRAP-04: Unified ForeignDiskImage & RAW/QCOW2 Conversion" do
     bmap.push!(df.VDI_BLOCK_FREE)
     bmap.push!(df.VDI_BLOCK_FREE)
     bmap.push!(df.VDI_BLOCK_FREE)
-    vdi = df.VdiImage.open(vdi_hdr, bmap).unwrap
+    vdi = ok!(df.VdiImage.open(vdi_hdr, bmap))
 
     # Format mismatch on unified open fails closed
-    expect(df.ForeignDiskImage.from_vdi(df.DiskFormat::Vmdk, vdi_hdr, df.VdiImage.open(vdi_hdr, bmap).unwrap).err?).to_eq(true)
+    expect(df.ForeignDiskImage.from_vdi(df.DiskFormat::Vmdk, vdi_hdr, ok!(df.VdiImage.open(vdi_hdr, bmap))).err?).to_eq(true)
 
-    unified = df.ForeignDiskImage.from_vdi(df.DiskFormat::Vdi, vdi_hdr, take vdi).unwrap
+    unified = ok!(df.ForeignDiskImage.from_vdi(df.DiskFormat::Vdi, vdi_hdr, take vdi))
     expect(unified.virtual_bytes).to_eq(4_194_304_u64)
     expect(unified.total_sectors).to_eq(8192_u64)
     expect(unified.translate_lba(8192_u64, 1_u64).err?).to_eq(true)
 
-    q_plan = unified.plan_conversion(job.target).unwrap
+    q_plan = ok!(unified.plan_conversion(job.target))
     expect(q_plan.qcow2_clusters).to_eq(64_u64)
     expect(q_plan.qcow2_header.size).to_eq(104_u64)
 
@@ -366,7 +366,7 @@ describe "TRAP-04: Unified ForeignDiskImage & RAW/QCOW2 Conversion" do
     expect(emit_plan_to_sink(q_plan, sink)).to_eq(true)
 
     raw_job = DiskConvertJob.factory(:to_raw)
-    r_plan = unified.plan_conversion(raw_job.target).unwrap
+    r_plan = ok!(unified.plan_conversion(raw_job.target))
     expect(r_plan.qcow2_header.size).to_eq(0_u64)
   end
 end

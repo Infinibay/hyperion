@@ -105,16 +105,16 @@ describe "Hyperion Unified Subsystem Integration" do
 
       c_res = subs.dispatch_img_command(req.op, req.path, req.fmt, req.size_mib, req.extra)
       expect(c_res.ok?).to_be_true
-      expect(has_substr?(c_res.unwrap, "hyperion_int_disk-1.qcow2")).to_be_true
+      expect(has_substr?(ok!(c_res), "hyperion_int_disk-1.qcow2")).to_be_true
       expect(fs.exists?(req.path)).to_be_true
 
       chk = subs.dispatch_img_command("check", req.path, "qcow2", 16_u64, "")
       expect(chk.ok?).to_be_true
-      expect(has_substr?(chk.unwrap, "\"ok\":true")).to_be_true
+      expect(has_substr?(ok!(chk), "\"ok\":true")).to_be_true
 
       snap = subs.dispatch_img_command("snapshot", req.path, "qcow2", 16_u64, "pre-upgrade")
       expect(snap.ok?).to_be_true
-      expect(has_substr?(snap.unwrap, "pre-upgrade")).to_be_true
+      expect(has_substr?(ok!(snap), "pre-upgrade")).to_be_true
 
       conv = subs.dispatch_img_command("convert", req.path, "raw", 16_u64, "/tmp/hyperion_int_out.raw")
       expect(conv.ok?).to_be_true

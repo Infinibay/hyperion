@@ -97,7 +97,7 @@ end
 describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
   context "Unified Micro-Driver BAR0/BAR2/BAR4 ABI & session_epoch memfd layout" do
     it "computes verified memfd layout and exposes BAR0/BAR2/BAR4 descriptors" do
-      layout = hbus.HBusMemfdLayout.compute(7_u64, 64_u64, 512_u64, 8_u64, 65536_u64).unwrap
+      layout = ok!(hbus.HBusMemfdLayout.compute(7_u64, 64_u64, 512_u64, 8_u64, 65536_u64))
       expect(layout.session_epoch).to_eq(7_u64)
       expect(layout.telemetry_offset).to_eq(0_u64)
       expect(layout.telemetry_size).to_eq(4096_u64)
@@ -152,7 +152,7 @@ describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
       page.publish!(snap_in)
       expect(page.current_seq).to_eq(2_u64)
 
-      got = page.read_consistent!.unwrap
+      got = ok!(page.read_consistent!)
       expect(got.seq).to_eq(2_u64)
       expect(got.session_epoch).to_eq(3_u64)
       expect(got.host_monotonic_ns).to_eq(123_456_789_u64)
@@ -183,7 +183,7 @@ describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
     it "encodes a fixed 32-byte header and dispatches frames with doorbell notification" do
       Factory.reset_sequences!
       prof = GuestProfile.factory(:full_dx)
-      mut ring = hbus.SpscRpcRing.create(8_u64, 256_u64, prof.session_epoch, prof.granted_caps, prof.credits).unwrap
+      mut ring = ok!(hbus.SpscRpcRing.create(8_u64, 256_u64, prof.session_epoch, prof.granted_caps, prof.credits))
 
       frame = hbus.HBusRpcFrame.create(
         hbus.HBUS_CHAN_SYS_EXEC, 1_u16, 42_u64, prof.session_epoch, str_bytes("uname -a")
@@ -198,7 +198,7 @@ describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
       expect(seq_res).to_be_ok_eq(0_u64)
       expect(ring.len).to_eq(1_u64)
 
-      popped = ring.try_pop_validated!(hbus.HBUS_CAP_SYS_EXEC, 2_u64).unwrap
+      popped = ok!(ring.try_pop_validated!(hbus.HBUS_CAP_SYS_EXEC, 2_u64))
       expect(popped.header.req_id).to_eq(42_u64)
       expect(popped.payload.size).to_eq(8_u64)
       expect(ring.available_credits).to_eq(62_u64)
@@ -206,28 +206,28 @@ describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
 
     it "rejects capability denial, credit exhaustion, stale session_epoch, and TOCTOU slot mutation" do
       prof = GuestProfile.factory(:unprivileged)
-      mut unpriv_ring = hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, prof.granted_caps, 10_u64).unwrap
+      mut unpriv_ring = ok!(hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, prof.granted_caps, 10_u64))
       f1 = hbus.HBusRpcFrame.create(hbus.HBUS_CHAN_SYS_EXEC, 1_u16, 1_u64, 1_u64, str_bytes("id"))
-      _ = unpriv_ring.push!(f1).unwrap
+      expect(unpriv_ring.push!(f1).ok?).to_be_true
       expect(unpriv_ring.try_pop_validated!(hbus.HBUS_CAP_SYS_EXEC, 1_u64).err?).to_eq(true)
 
       # Credit exhaustion
-      mut low_credit_ring = hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, hbus.HBUS_CAP_SYS_EXEC, 1_u64).unwrap
+      mut low_credit_ring = ok!(hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, hbus.HBUS_CAP_SYS_EXEC, 1_u64))
       f2 = hbus.HBusRpcFrame.create(hbus.HBUS_CHAN_SYS_EXEC, 1_u16, 2_u64, 1_u64, str_bytes("ls"))
-      _ = low_credit_ring.push!(f2).unwrap
+      expect(low_credit_ring.push!(f2).ok?).to_be_true
       expect(low_credit_ring.try_pop_validated!(hbus.HBUS_CAP_SYS_EXEC, 5_u64).err?).to_eq(true)
 
       # Stale session_epoch after bump
-      mut ep_ring = hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, hbus.HBUS_CAP_CONTROL, 10_u64).unwrap
+      mut ep_ring = ok!(hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, hbus.HBUS_CAP_CONTROL, 10_u64))
       f3 = hbus.HBusRpcFrame.create(hbus.HBUS_CHAN_CONTROL, 1_u16, 3_u64, 1_u64, str_bytes("ping"))
-      _ = ep_ring.push!(f3).unwrap
-      _ = ep_ring.bump_session_epoch!(2_u64).unwrap
+      expect(ep_ring.push!(f3).ok?).to_be_true
+      expect(ep_ring.bump_session_epoch!(2_u64).ok?).to_be_true
       expect(ep_ring.try_pop_validated!(hbus.HBUS_CAP_CONTROL, 1_u64).err?).to_eq(true)
 
       # Anti-TOCTOU: guest mutates payload_len in shared backing to exceed max_payload (96 bytes)
-      mut toctou_ring = hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, hbus.HBUS_CAP_CONTROL, 10_u64).unwrap
+      mut toctou_ring = ok!(hbus.SpscRpcRing.create(4_u64, 128_u64, 1_u64, hbus.HBUS_CAP_CONTROL, 10_u64))
       f4 = hbus.HBusRpcFrame.create(hbus.HBUS_CHAN_CONTROL, 1_u16, 4_u64, 1_u64, str_bytes("ok"))
-      _ = toctou_ring.push!(f4).unwrap
+      expect(toctou_ring.push!(f4).ok?).to_be_true
       # Offset 12..15 is payload_len; write 0x00010000 (65536 > 96) directly into shared slot 0
       toctou_ring.raw_mutate_slot_byte!(0_u64, 14_u64, 1_u8)
       expect(toctou_ring.try_pop_validated!(hbus.HBUS_CAP_CONTROL, 1_u64).err?).to_eq(true)
@@ -235,8 +235,8 @@ describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
 
       # Valid frame popped is isolated from subsequent shared-memory overwrite
       f5 = hbus.HBusRpcFrame.create(hbus.HBUS_CHAN_CONTROL, 1_u16, 5_u64, 1_u64, str_bytes("safe"))
-      _ = toctou_ring.push!(f5).unwrap
-      popped = toctou_ring.try_pop_validated!(hbus.HBUS_CAP_CONTROL, 1_u64).unwrap
+      expect(toctou_ring.push!(f5).ok?).to_be_true
+      popped = ok!(toctou_ring.try_pop_validated!(hbus.HBUS_CAP_CONTROL, 1_u64))
       # Mutate slot 1 after pop; private copy in `popped` must be untouched
       toctou_ring.raw_mutate_slot_byte!(1_u64, 32_u64, 0xFF_u8)
       expect(popped.payload[0]).to_eq(115_u8) # 's'
@@ -245,41 +245,41 @@ describe "BUS-01: HyperBus (HBus) 3-Plane PCIe Fabric" do
 
   context "Plane 3: Bulk Zero-Copy Slab Arena & Automatic vhost-vsock Fallback" do
     it "allocates, verifies CRC32C, and prevents use-after-free & double-free via generation counters" do
-      mut arena = hbus.SlabArena.create(2_u64, 4096_u64, 1_u64).unwrap
-      mut desc = arena.alloc_slab!(16_u64).unwrap
+      mut arena = ok!(hbus.SlabArena.create(2_u64, 4096_u64, 1_u64))
+      mut desc = ok!(arena.alloc_slab!(16_u64))
       expect(arena.available_slabs).to_eq(1_u64)
 
       payload = str_bytes("zero-copy-slab!")
-      _ = arena.write_slab!(mut desc, payload).unwrap
-      read_back = arena.read_slab(desc).unwrap
+      expect(arena.write_slab!(mut desc, payload).ok?).to_be_true
+      read_back = ok!(arena.read_slab(desc))
       expect(read_back.size).to_eq(15_u64)
       expect(read_back[0]).to_eq(122_u8) # 'z'
 
       # Free slab -> generation increments; old descriptor cannot be read or double-freed
-      _ = arena.free_slab!(desc).unwrap
+      expect(arena.free_slab!(desc).ok?).to_be_true
       expect(arena.available_slabs).to_eq(2_u64)
       expect(arena.read_slab(desc).err?).to_eq(true)
       expect(arena.free_slab!(desc).err?).to_eq(true)
     end
 
     it "automatically falls back to binary vhost-vsock transport when PCIe is unavailable" do
-      t_pcie = hbus.HBusTransport.negotiate(true, 10_u32, 4_u64).unwrap
+      t_pcie = ok!(hbus.HBusTransport.negotiate(true, 10_u32, 4_u64))
       expect(t_pcie.pcie_direct?).to_eq(true)
 
       # Invalid CID (< 3) rejected when PCIe is unavailable
       expect(hbus.HBusTransport.negotiate(false, 2_u32, 4_u64).err?).to_eq(true)
 
-      mut t_fb = hbus.HBusTransport.negotiate(false, 12_u32, 4_u64).unwrap
+      mut t_fb = ok!(hbus.HBusTransport.negotiate(false, 12_u32, 4_u64))
       expect(t_fb.vsock_fallback?).to_eq(true)
       expect(t_fb.fallback_reason).to_eq("pcie_bar_unavailable")
 
       frame = hbus.HBusRpcFrame.create(hbus.HBUS_CHAN_CONTROL, 9_u16, 77_u64, 4_u64, str_bytes("hello-vsock"))
-      sent_len = t_fb.send_vsock_binary!(frame).unwrap
+      sent_len = ok!(t_fb.send_vsock_binary!(frame))
       expect(sent_len).to_eq(32_u64 + 11_u64)
 
       # Loopback wire bytes into RX and validate through verified validator
       t_fb.inject_vsock_rx!(frame.encode_wire)
-      recvd = t_fb.recv_vsock_binary!(hbus.HBUS_CAP_CONTROL, hbus.HBUS_CAP_CONTROL, 5_u64).unwrap
+      recvd = ok!(t_fb.recv_vsock_binary!(hbus.HBUS_CAP_CONTROL, hbus.HBUS_CAP_CONTROL, 5_u64))
       expect(recvd.header.req_id).to_eq(77_u64)
       expect(recvd.payload.size).to_eq(11_u64)
     end
@@ -293,24 +293,24 @@ end
 #[cfg(test)]
 describe "BUS-02: Host-Anchored Secret & Identity Broker" do
   it "issues & verifies ephemeral OIDC/mTLS tokens and enforces TTL, expiry & revocation" do
-    mut broker = sb.SecretBroker.create(2_u64).unwrap
-    _ = broker.register_key!("host-idp-1", make_seed(1_u8)).unwrap
+    mut broker = ok!(sb.SecretBroker.create(2_u64))
+    expect(broker.register_key!("host-idp-1", make_seed(1_u8)).ok?).to_be_true
 
     now = 1_000_000_000_u64
-    oidc = broker.issue_ephemeral_token!(
+    oidc = ok!(broker.issue_ephemeral_token!(
       "host-idp-1", sb.CredentialKind::OidcJwt,
       "vm:dev-42", "https://api.infinibay.local", 300_u64, now, sb.SECRET_CAP_TOKEN
-    ).unwrap
+    ))
 
     expect(broker.verify_token(oidc, "host-idp-1", now + 10_000_000_000_u64)).to_be_ok_eq(true)
     # Expired at now + 300s
     expect(broker.verify_token(oidc, "host-idp-1", now + 300_000_000_000_u64).err?).to_eq(true)
 
     # mTLS token issuance & explicit revocation
-    mtls = broker.issue_ephemeral_token!(
+    mtls = ok!(broker.issue_ephemeral_token!(
       "host-idp-1", sb.CredentialKind::MtlsClientCert,
       "spiffe://infinibay/vm/42", "internal-mesh", 60_u64, now, sb.SECRET_CAP_TOKEN
-    ).unwrap
+    ))
     expect(broker.verify_token(mtls, "host-idp-1", now + 1_000_u64)).to_be_ok_eq(true)
     expect(broker.revoke_token!(mtls.token_id)).to_eq(true)
     expect(broker.verify_token(mtls, "host-idp-1", now + 2_000_u64).err?).to_eq(true)
@@ -325,8 +325,8 @@ describe "BUS-02: Host-Anchored Secret & Identity Broker" do
   end
 
   it "performs blind Ed25519 signing, blocks replay nonces, and zeroizes all keys on seal" do
-    mut broker = sb.SecretBroker.create(9_u64).unwrap
-    _ = broker.register_key!("ssh-agent-key", make_seed(42_u8)).unwrap
+    mut broker = ok!(sb.SecretBroker.create(9_u64))
+    expect(broker.register_key!("ssh-agent-key", make_seed(42_u8)).ok?).to_be_true
 
     req = sb.BlindSignRequest.new(
       req_id: 101_u64,
@@ -341,7 +341,7 @@ describe "BUS-02: Host-Anchored Secret & Identity Broker" do
     expect(broker.blind_sign!(req, sb.SECRET_CAP_TOKEN).err?).to_eq(true)
 
     # Succeeds with SECRET_CAP_SIGN and verifies cryptographically
-    resp = broker.blind_sign!(req, sb.SECRET_CAP_SIGN).unwrap
+    resp = ok!(broker.blind_sign!(req, sb.SECRET_CAP_SIGN))
     expect(broker.verify_blind_signature(req, resp)).to_eq(true)
 
     # Replay with same nonce is rejected
@@ -378,7 +378,7 @@ describe "BUS-03: On-Demand Capability Mounts & Zero-Copy Clipboard / DnD" do
     expect(mgr.issue_token!("/mnt/../etc", "/srv/work", hbus.MountPolicy::ReadOnly, now, 1000_u64, hbus.HBUS_CAP_MOUNT_RO).err?).to_eq(true)
 
     # ReadOnly token allows read, denies write, denies after expiry
-    ro = mgr.issue_token!("/mnt/docs", "/srv/tenant/docs", hbus.MountPolicy::ReadOnly, now, 1000_u64, hbus.HBUS_CAP_MOUNT_RO).unwrap
+    ro = ok!(mgr.issue_token!("/mnt/docs", "/srv/tenant/docs", hbus.MountPolicy::ReadOnly, now, 1000_u64, hbus.HBUS_CAP_MOUNT_RO))
     expect(mgr.authorize_access(ro.token_id, ro.scope_mac, false, now + 500_u64)).to_be_ok_eq("/srv/tenant/docs")
     expect(mgr.authorize_access(ro.token_id, ro.scope_mac, true, now + 500_u64).err?).to_eq(true)
     expect(mgr.authorize_access(ro.token_id, ro.scope_mac, false, now + 1000_u64).err?).to_eq(true)
@@ -389,14 +389,14 @@ describe "BUS-03: On-Demand Capability Mounts & Zero-Copy Clipboard / DnD" do
 
     # ReadWrite token requires HBUS_CAP_MOUNT_RW and respects revocation
     expect(mgr.issue_token!("/mnt/rw", "/srv/rw", hbus.MountPolicy::ReadWrite, now, 1000_u64, hbus.HBUS_CAP_MOUNT_RO).err?).to_eq(true)
-    rw = mgr.issue_token!("/mnt/rw", "/srv/rw", hbus.MountPolicy::ReadWrite, now, 1000_u64, hbus.HBUS_CAP_MOUNT_RW).unwrap
+    rw = ok!(mgr.issue_token!("/mnt/rw", "/srv/rw", hbus.MountPolicy::ReadWrite, now, 1000_u64, hbus.HBUS_CAP_MOUNT_RW))
     expect(mgr.authorize_access(rw.token_id, rw.scope_mac, true, now + 100_u64)).to_be_ok_eq("/srv/rw")
     expect(mgr.revoke_token!(rw.token_id)).to_eq(true)
     expect(mgr.authorize_access(rw.token_id, rw.scope_mac, true, now + 200_u64).err?).to_eq(true)
   end
 
   it "transfers clipboard & DnD payloads zero-copy via SlabArena and frees slab on consume" do
-    mut arena = hbus.SlabArena.create(4_u64, 4096_u64, 1_u64).unwrap
+    mut arena = ok!(hbus.SlabArena.create(4_u64, 4096_u64, 1_u64))
     mut clip = hbus.ClipboardSlabChannel.create
 
     # Capability denied without HBUS_CAP_CLIPBOARD
@@ -409,12 +409,12 @@ describe "BUS-03: On-Demand Capability Mounts & Zero-Copy Clipboard / DnD" do
       mut arena, hbus.TransferDirection::HostToGuest, "application/octet-stream", str_bytes("x"), true, "../evil.sh", hbus.HBUS_CAP_DND
     ).err?).to_eq(true)
 
-    offer = clip.publish_transfer!(
+    offer = ok!(clip.publish_transfer!(
       mut arena, hbus.TransferDirection::HostToGuest, "text/plain", str_bytes("HyperBus Clipboard!"), false, "", hbus.HBUS_CAP_CLIPBOARD
-    ).unwrap
+    ))
     expect(arena.available_slabs).to_eq(3_u64)
 
-    received = clip.consume_transfer!(mut arena, offer.transfer_id).unwrap
+    received = ok!(clip.consume_transfer!(mut arena, offer.transfer_id))
     expect(received.size).to_eq(19_u64)
     expect(arena.available_slabs).to_eq(4_u64)
   end
@@ -432,7 +432,7 @@ describe "BUS-04: vdi.computer_use & Native DX Channel" do
     args.push!("-la".to_string)
 
     expect(exec_ch.submit_exec!("ls", args, "/workspace", 500_u32, 0_u64).err?).to_eq(true)
-    req = exec_ch.submit_exec!("ls", args, "/workspace", 500_u32, hbus.HBUS_CAP_SYS_EXEC).unwrap
+    req = ok!(exec_ch.submit_exec!("ls", args, "/workspace", 500_u32, hbus.HBUS_CAP_SYS_EXEC))
     expect(req.exec_id).to_eq(1_u64)
     exec_ch.push_chunk!(hbus.ExecChunk.new(exec_id: req.exec_id, stream_id: 1_u8, seq: 0_u32, data: str_bytes("ok\n"), eof: true))
     exec_ch.finish_exec!(hbus.ExecExit.new(exec_id: req.exec_id, exit_code: 0_i32, elapsed_us: 320_u64))
@@ -440,8 +440,8 @@ describe "BUS-04: vdi.computer_use & Native DX Channel" do
     expect(exec_ch.exit_count).to_eq(1_u64)
 
     mut cu = hbus.ComputerUseChannel.create
-    mut arena = hbus.SlabArena.create(2_u64, 4096_u64, 1_u64).unwrap
-    desc = arena.alloc_slab!(1024_u64).unwrap
+    mut arena = ok!(hbus.SlabArena.create(2_u64, 4096_u64, 1_u64))
+    desc = ok!(arena.alloc_slab!(1024_u64))
     hfb = hbus.Hfb0FrameHandle.new(
       frame_seq: 10_u64, width: 1920_u32, height: 1080_u32, stride: 7680_u32,
       format_fourcc: 0x34325241_u32, slab_desc: desc,
@@ -503,7 +503,7 @@ describe "BUS-05: Collaborative Introspection" do
 
     # Sub-second freeze -> ack within 120ms -> thaw -> running
     expect(q.request_freeze!(1_u64, 500_u64, 10_000_000_u64, hbus.HBUS_CAP_QUIESCE).ok?).to_eq(true)
-    dur_us = q.ack_frozen!(1_u64, 130_000_000_u64).unwrap
+    dur_us = ok!(q.ack_frozen!(1_u64, 130_000_000_u64))
     expect(dur_us).to_eq(120_000_u64)
     expect(q.state_code).to_eq(2_u32) # Frozen
     expect(q.request_thaw!(1_u64).ok?).to_eq(true)
@@ -541,7 +541,7 @@ describe "BUS-05: Collaborative Introspection" do
     hbus.publish_introspection_to_telemetry!(
       mut page, psi, q, wt, false, 6_u64, 9_000_000_u64, 5_000_000_u64, 12_000_u64, 4_000_000_u64
     )
-    snap = page.read_consistent!.unwrap
+    snap = ok!(page.read_consistent!)
     expect(snap.cpu_pressure_avg10_ppm).to_eq(25000_u32)
     expect(snap.mem_pressure_avg10_ppm).to_eq(5000_u32)
     expect(snap.io_pressure_avg10_ppm).to_eq(1200_u32)
@@ -561,11 +561,11 @@ end
 #[cfg(test)]
 describe "WAVE A LIVE: Kernel memfd Dual-Mapping, Path-Segment Guard & Bounded Nonce Window" do
   it "transfers Telemetry seqlock, SPSC RPC frames & Slab Arena zero-copy across two distinct mmap views of one memfd" do
-    layout = hbus.HBusMemfdLayout.compute(11_u64, 16_u64, 256_u64, 4_u64, 4096_u64).unwrap
+    layout = ok!(hbus.HBusMemfdLayout.compute(11_u64, 16_u64, 256_u64, 4_u64, 4096_u64))
     caps = hbus.HBUS_CAP_SYS_EXEC | hbus.HBUS_CAP_CONTROL
 
-    mut host_view = hbus.LiveHBusRegion.create(layout, caps, 32_u64).unwrap
-    mut guest_view = hbus.LiveHBusRegion.attach_fd(host_view.raw_fd, layout, caps, 32_u64).unwrap
+    mut host_view = ok!(hbus.LiveHBusRegion.create(layout, caps, 32_u64))
+    mut guest_view = ok!(hbus.LiveHBusRegion.attach_fd(host_view.raw_fd, layout, caps, 32_u64))
 
     expect(host_view.mapped?).to_eq(true)
     expect(guest_view.mapped?).to_eq(true)
@@ -580,10 +580,10 @@ describe "WAVE A LIVE: Kernel memfd Dual-Mapping, Path-Segment Guard & Bounded N
       active_windows: 3_u32, vcpu_steal_ns: 4096_u64, guest_free_mem_kb: 1_048_576_u64,
       quiesce_state: 0_u32, vsock_fallback_active: false
     )
-    seq_out = host_view.publish_telemetry!(snap_in).unwrap
+    seq_out = ok!(host_view.publish_telemetry!(snap_in))
     expect(seq_out).to_eq(2_u64)
 
-    got_snap = guest_view.read_telemetry_consistent.unwrap
+    got_snap = ok!(guest_view.read_telemetry_consistent)
     expect(got_snap.seq).to_eq(2_u64)
     expect(got_snap.session_epoch).to_eq(11_u64)
     expect(got_snap.host_monotonic_ns).to_eq(777_000_000_u64)
@@ -594,10 +594,10 @@ describe "WAVE A LIVE: Kernel memfd Dual-Mapping, Path-Segment Guard & Bounded N
     tx_frame = hbus.HBusRpcFrame.create(
       hbus.HBUS_CHAN_SYS_EXEC, 7_u16, 1234_u64, 11_u64, str_bytes("live-memfd-rpc")
     )
-    pushed_seq = guest_view.push_tx_rpc!(tx_frame).unwrap
+    pushed_seq = ok!(guest_view.push_tx_rpc!(tx_frame))
     expect(pushed_seq).to_eq(0_u64)
 
-    popped = host_view.pop_tx_rpc_validated!(hbus.HBUS_CAP_SYS_EXEC, 3_u64).unwrap
+    popped = ok!(host_view.pop_tx_rpc_validated!(hbus.HBUS_CAP_SYS_EXEC, 3_u64))
     expect(popped.header.req_id).to_eq(1234_u64)
     expect(popped.payload.size).to_eq(14_u64)
     expect(popped.payload[0]).to_eq(108_u8) # 'l'
@@ -605,8 +605,8 @@ describe "WAVE A LIVE: Kernel memfd Dual-Mapping, Path-Segment Guard & Bounded N
 
     # 3. Plane 3: Guest writes zero-copy Bulk Slab Arena in shared memfd; Host reads & verifies CRC32C
     slab_data = str_bytes("Zero-Copy Kernel memfd Slab Payload!")
-    desc = guest_view.write_slab_shared!(2_u32, 64_u64, slab_data, 1_u32).unwrap
-    host_read = host_view.read_slab_shared(desc).unwrap
+    desc = ok!(guest_view.write_slab_shared!(2_u32, 64_u64, slab_data, 1_u32))
+    host_read = ok!(host_view.read_slab_shared(desc))
     expect(host_read.size).to_eq(36_u64)
     expect(host_read[0]).to_eq(90_u8) # 'Z'
     expect(host_read[35]).to_eq(33_u8) # '!'
@@ -628,8 +628,8 @@ describe "WAVE A LIVE: Kernel memfd Dual-Mapping, Path-Segment Guard & Bounded N
   end
 
   it "bounds SecretBroker replay-nonce tracking with a fixed circular eviction window" do
-    mut broker = sb.SecretBroker.create(3_u64, 4_u64).unwrap
-    _ = broker.register_key!("k1", make_seed(77_u8)).unwrap
+    mut broker = ok!(sb.SecretBroker.create(3_u64, 4_u64))
+    expect(broker.register_key!("k1", make_seed(77_u8)).ok?).to_be_true
 
     # Sign 6 distinct nonces into a window of size 4 -> tracked count stays capped at 4
     n = 1_u64

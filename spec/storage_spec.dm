@@ -171,7 +171,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
 
   context "IoUringEngine async scheduler" do
     it "executes NOP, WRITE, READ, FSYNC, and FALLOCATE (discard) batches" do
-      mut eng = io_uring.IoUringEngine.create(16_u32).unwrap
+      mut eng = ok!(io_uring.IoUringEngine.create(16_u32))
       mut backend = io_uring.MemBlockBackend.create(4096_u64)
 
       payload = make_pattern_buf(512_u64, 0x30_u8)
@@ -195,7 +195,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       expect(cqes[2].res).to_eq(0_i32)
       expect(cqes[3].res).to_eq(512_i32)
 
-      read_back = eng.take_read_result!(4_u64).unwrap
+      read_back = some!(eng.take_read_result!(4_u64))
       expect(read_back[0]).to_eq(0x30_u8)
       expect(read_back[511]).to_eq(0x2F_u8)
       # Verify zero payload leak after write & read consumption
@@ -213,11 +213,11 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       fd = io_uring.live_open_rw_create(tmp_path)
       expect(fd >= 0_i32).to_be_true
 
-      mut ring = io_uring.LiveIoUring.setup(16_u32).unwrap
+      mut ring = ok!(io_uring.LiveIoUring.setup(16_u32))
       # 1. Real kernel IORING_OP_NOP
       expect(ring.submit_nop!(1001_u64).ok?).to_be_true
       expect(ring.enter_and_wait!(1_u32, 1_u32).ok?).to_be_true
-      c_nop = ring.reap_cqe!.unwrap
+      c_nop = some!(ring.reap_cqe!)
       expect(c_nop.user_data).to_eq(1001_u64)
       expect(c_nop.res).to_eq(0_i32)
 
@@ -225,13 +225,13 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       wbuf = make_pattern_buf(4096_u64, 0xA5_u8)
       expect(ring.submit_write_buf!(fd, 0_u64, wbuf, 1002_u64).ok?).to_be_true
       expect(ring.enter_and_wait!(1_u32, 1_u32).ok?).to_be_true
-      c_wr = ring.reap_cqe!.unwrap
+      c_wr = some!(ring.reap_cqe!)
       expect(c_wr.user_data).to_eq(1002_u64)
       expect(c_wr.res).to_eq(4096_i32)
 
       expect(ring.submit_fsync!(fd, 1003_u64, true).ok?).to_be_true
       expect(ring.enter_and_wait!(1_u32, 1_u32).ok?).to_be_true
-      c_fs = ring.reap_cqe!.unwrap
+      c_fs = some!(ring.reap_cqe!)
       expect(c_fs.user_data).to_eq(1003_u64)
       expect(c_fs.res).to_eq(0_i32)
 
@@ -240,7 +240,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       rbuf.resize!(4096_u64)
       expect(ring.submit_read_buf!(fd, 0_u64, mut rbuf, 1004_u64).ok?).to_be_true
       expect(ring.enter_and_wait!(1_u32, 1_u32).ok?).to_be_true
-      c_rd = ring.reap_cqe!.unwrap
+      c_rd = some!(ring.reap_cqe!)
       expect(c_rd.user_data).to_eq(1004_u64)
       expect(c_rd.res).to_eq(4096_i32)
       expect(rbuf[0]).to_eq(0xA5_u8)
@@ -253,7 +253,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
     end
 
     it "cancels subsequent linked SQEs with -ECANCELED when an IOSQE_IO_LINK fails" do
-      mut eng = io_uring.IoUringEngine.create(16_u32).unwrap
+      mut eng = ok!(io_uring.IoUringEngine.create(16_u32))
       mut ro_backend = io_uring.MemBlockBackend.create(1024_u64, true)
 
       # Linked write to RO backend fails with -EROFS -> linked fsync must be cancelled (-ECANCELED)
@@ -262,9 +262,9 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       expect(eng.submit_nop!(12_u64).ok?).to_be_true
 
       expect(eng.submit_and_process!(mut ro_backend)).to_eq(3_u32)
-      c1 = eng.reap_cqe!.unwrap
-      c2 = eng.reap_cqe!.unwrap
-      c3 = eng.reap_cqe!.unwrap
+      c1 = some!(eng.reap_cqe!)
+      c2 = some!(eng.reap_cqe!)
+      c3 = some!(eng.reap_cqe!)
 
       expect(c1.res).to_eq(io_uring.IORING_ERR_EROFS)
       expect(c2.res).to_eq(io_uring.IORING_ERR_ECANCELED)
@@ -275,7 +275,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
 
   context "Packed Virtqueue (VirtIO 1.1+) & VirtIO-Blk Multi-Queue Dispatcher" do
     it "verifies wrap-counter flipping and avail/used flag transitions across full ring wrap" do
-      mut pvq = vsto.PackedVirtqueue.create(4_u32).unwrap
+      mut pvq = ok!(vsto.PackedVirtqueue.create(4_u32))
       expect(pvq.driver_wrap).to_be_true
       expect(pvq.device_wrap).to_be_true
 
@@ -292,7 +292,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       # Device polls all 4 available descriptors and marks them used
       j = 0_u16
       while j < 4_u16
-        d = pvq.device_poll_avail!.unwrap
+        d = some!(pvq.device_poll_avail!)
         expect(d.id).to_eq(j)
         pvq.device_mark_used!(d.id, 512_u32, true)
         j += 1_u16
@@ -303,18 +303,18 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
 
       # Second wrap generation (wrap_counter = false): submit & poll works seamlessly
       pvq.driver_submit!(0x9000_u64, 1024_u32, 42_u16, vsto.VIRTQ_PACKED_DESC_F_WRITE)
-      d2 = pvq.device_poll_avail!.unwrap
+      d2 = some!(pvq.device_poll_avail!)
       expect(d2.id).to_eq(42_u16)
       expect(vsto.packed_desc_is_avail?(d2.flags, false)).to_be_true
       expect(vsto.packed_desc_is_used?(d2.flags, false)).to_be_false
     end
 
     it "dispatches VirtIO-Blk multi-queue I/O across vCPUs via Packed VQ + io_uring" do
-      mut disp = vsto.VirtioBlkMqDispatcher.create(4_u32, 16_u32).unwrap
+      mut disp = ok!(vsto.VirtioBlkMqDispatcher.create(4_u32, 16_u32))
       mut backend = io_uring.MemBlockBackend.create(8192_u64)
 
-      q0 = disp.dispatch_write!(0_u32, 100_u16, 0_u64, make_pattern_buf(512_u64, 0xAA_u8)).unwrap
-      q1 = disp.dispatch_write!(5_u32, 101_u16, 512_u64, make_pattern_buf(512_u64, 0x55_u8)).unwrap
+      q0 = ok!(disp.dispatch_write!(0_u32, 100_u16, 0_u64, make_pattern_buf(512_u64, 0xAA_u8)))
+      q1 = ok!(disp.dispatch_write!(5_u32, 101_u16, 512_u64, make_pattern_buf(512_u64, 0x55_u8)))
       expect(q0).to_eq(0_u32)
       expect(q1).to_eq(1_u32) # 5 % 4 == 1
 
@@ -324,7 +324,7 @@ describe "STO-01: io_uring, Packed Virtqueues & VirtIO-Blk Multi-Queue" do
       expect(backend.byte_at(0_u64)).to_eq(0xAA_u8)
       expect(backend.byte_at(512_u64)).to_eq(0x55_u8)
 
-      q2 = disp.dispatch_read!(2_u32, 102_u16, 512_u64, 512_u32).unwrap
+      q2 = ok!(disp.dispatch_read!(2_u32, 102_u16, 512_u64, 512_u32))
       expect(q2).to_eq(2_u32)
       expect(disp.process_all!(mut backend)).to_eq(1_u32)
     end
@@ -353,11 +353,11 @@ describe "STO-02: vhost-user Protocol Core & VhostUserBlkClient" do
       expect(fds.get_fd(0_u32)).to_eq(Some(10_i32))
 
       payload = make_pattern_buf(16_u64, 7_u8)
-      frame = vhost_user.VhostUserFrame.new_request(vhost_user.VHOST_USER_SET_FEATURES, payload, fds, true).unwrap
+      frame = ok!(vhost_user.VhostUserFrame.new_request(vhost_user.VHOST_USER_SET_FEATURES, payload, fds, true))
       raw = frame.encode_bytes
       expect(raw.size).to_eq(28_u64)
 
-      decoded = vhost_user.VhostUserFrame.decode_bytes(raw, vhost_user.ScmRightsFdTable.empty).unwrap
+      decoded = ok!(vhost_user.VhostUserFrame.decode_bytes(raw, vhost_user.ScmRightsFdTable.empty))
       expect(decoded.header.request).to_eq(vhost_user.VHOST_USER_SET_FEATURES)
       expect(decoded.header.version).to_eq(1_u32)
       expect(decoded.header.need_reply?).to_be_true
@@ -377,7 +377,7 @@ describe "STO-02: vhost-user Protocol Core & VhostUserBlkClient" do
       expect(server.owner_set).to_be_true
 
       expect(client.set_features!(mut server, client.backend_features).ok?).to_be_true
-      cfg = client.fetch_blk_config!(mut server).unwrap
+      cfg = ok!(client.fetch_blk_config!(mut server))
       expect(cfg.capacity_sectors).to_eq(2097152_u64)
       expect(cfg.blk_size).to_eq(4096_u32)
       expect(cfg.num_queues).to_eq(4_u16)
@@ -425,30 +425,30 @@ describe "STO-02: vhost-user Protocol Core & VhostUserBlkClient" do
     end
 
     it "transfers a live memfd FD + vhost-user frame across real AF_UNIX socketpair via SCM_RIGHTS" do
-      mut pair = vhost_user.LiveVhostUserSocket.create_pair.unwrap
+      mut pair = ok!(vhost_user.LiveVhostUserSocket.create_pair)
       secret = make_pattern_buf(64_u64, 0x5A_u8)
-      memfd = vhost_user.live_create_memfd("hyperion-vu-ram", secret).unwrap
+      memfd = ok!(vhost_user.live_create_memfd("hyperion-vu-ram", secret))
 
       # Build a VHOST_USER_SET_MEM_TABLE frame carrying the real memfd via SCM_RIGHTS
       mut fds = vhost_user.ScmRightsFdTable.single(memfd)
       payload = make_pattern_buf(40_u64, 1_u8)
-      frame = vhost_user.VhostUserFrame.new_request(vhost_user.VHOST_USER_SET_MEM_TABLE, payload, fds, true).unwrap
+      frame = ok!(vhost_user.VhostUserFrame.new_request(vhost_user.VHOST_USER_SET_MEM_TABLE, payload, fds, true))
 
-      sent = pair.client.send_frame!(frame).unwrap
+      sent = ok!(pair.client.send_frame!(frame))
       expect(sent).to_eq(52_u64) # 12B header + 40B payload
 
-      rx = pair.server.recv_frame!.unwrap
+      rx = ok!(pair.server.recv_frame!)
       expect(rx.header.request).to_eq(vhost_user.VHOST_USER_SET_MEM_TABLE)
       expect(rx.header.need_reply?).to_be_true
       expect(rx.payload.size).to_eq(40_u64)
       expect(rx.fds.count).to_eq(1_u32)
 
-      rx_fd = rx.fds.get_fd(0_u32).unwrap
+      rx_fd = some!(rx.fds.get_fd(0_u32))
       expect(rx_fd >= 0_i32).to_be_true
       expect(rx_fd != memfd).to_be_true # kernel duplicated FD into new descriptor number
 
       # Reading from the received SCM_RIGHTS FD returns the exact shared RAM bytes!
-      read_back = vhost_user.live_pread_fd(rx_fd, 64_u64, 0).unwrap
+      read_back = ok!(vhost_user.live_pread_fd(rx_fd, 64_u64, 0))
       expect(read_back.size).to_eq(64_u64)
       expect(read_back[0]).to_eq(0x5A_u8)
       expect(read_back[63]).to_eq(0x99_u8)
@@ -468,7 +468,7 @@ end
 #[cfg(test)]
 describe "STO-03: VirtioFs Device Model & DAX Window" do
   it "validates 36-byte FUSE tag config, hiprio+req queues, and vhost-user-fs binding" do
-    mut fsdev = vsto.VirtioFsDevice.create("workspace", 4_u32, 0x2_0000_0000_u64, 65536_u64, "/run/virtiofsd.sock").unwrap
+    mut fsdev = ok!(vsto.VirtioFsDevice.create("workspace", 4_u32, 0x2_0000_0000_u64, 65536_u64, "/run/virtiofsd.sock"))
     expect(fsdev.total_queues).to_eq(5_u32)
 
     cfg_bytes = fsdev.config.encode
@@ -489,13 +489,13 @@ describe "STO-03: VirtioFs Device Model & DAX Window" do
   end
 
   it "allocates page-aligned DAX GPA mappings with verified bounds and unmaps cleanly" do
-    mut dax = vsto.DaxWindowAllocator.create(0x4_0000_0000_u64, 16384_u64).unwrap
-    m1 = dax.map_region!(1001_u64, 100_u64).unwrap
+    mut dax = ok!(vsto.DaxWindowAllocator.create(0x4_0000_0000_u64, 16384_u64))
+    m1 = ok!(dax.map_region!(1001_u64, 100_u64))
     expect(m1.offset).to_eq(0_u64)
     expect(m1.len).to_eq(4096_u64)
     expect(m1.gpa).to_eq(0x4_0000_0000_u64)
 
-    m2 = dax.map_region!(1002_u64, 8192_u64).unwrap
+    m2 = ok!(dax.map_region!(1002_u64, 8192_u64))
     expect(m2.offset).to_eq(4096_u64)
     expect(m2.gpa).to_eq(0x4_0000_1000_u64)
     expect(dax.used_bytes).to_eq(12288_u64)
@@ -508,7 +508,7 @@ describe "STO-03: VirtioFs Device Model & DAX Window" do
     expect(dax.used_bytes).to_eq(8192_u64)
 
     # Reclaimed 4 KiB slot at offset 0 is reused by free-list (no bump leak!)
-    m3 = dax.map_region!(1004_u64, 4096_u64).unwrap
+    m3 = ok!(dax.map_region!(1004_u64, 4096_u64))
     expect(m3.offset).to_eq(0_u64)
     expect(m3.gpa).to_eq(0x4_0000_0000_u64)
     expect(dax.used_bytes).to_eq(12288_u64)
@@ -517,7 +517,7 @@ describe "STO-03: VirtioFs Device Model & DAX Window" do
     expect(dax.unmap_by_gpa!(m3.gpa)).to_be_true
     expect(dax.unmap_by_gpa!(m2.gpa)).to_be_true
     expect(dax.used_bytes).to_eq(0_u64)
-    m_full = dax.map_region!(1005_u64, 16384_u64).unwrap
+    m_full = ok!(dax.map_region!(1005_u64, 16384_u64))
     expect(m_full.offset).to_eq(0_u64)
     expect(m_full.len).to_eq(16384_u64)
   end
@@ -560,7 +560,7 @@ describe "STO-04: Emulated PCIe NVMe 1.4/2.0 Controller" do
       spec = Factory.build(DiskFixtureSpec)
 
       mut ctrl = nvme.NvmeController.create("SN-HYPERION-42")
-      ns1 = nvme.NvmeNamespace.create(1_u32, spec.sectors, spec.block_size, spec.read_only).unwrap
+      ns1 = ok!(nvme.NvmeNamespace.create(1_u32, spec.sectors, spec.block_size, spec.read_only))
       expect(ctrl.attach_namespace!(ns1).ok?).to_be_true
 
       ctrl.mmio_write32(nvme.NVME_REG_AQA, 0x001F_001F_u32)
@@ -570,58 +570,58 @@ describe "STO-04: Emulated PCIe NVMe 1.4/2.0 Controller" do
 
       # 1. Identify Controller & Namespace
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.identify(1_u16, nvme.NVME_CNS_CONTROLLER)).ok?).to_be_true
-      cqe_id = ctrl.pop_cqe!(0_u16).unwrap
+      cqe_id = some!(ctrl.pop_cqe!(0_u16))
       expect(cqe_id.success?).to_be_true
       expect(ctrl.last_identify_buf.size).to_eq(4096_u64)
       expect(ctrl.last_identify_buf[4]).to_eq(0x53_u8) # 'S' from SN-HYPERION-42
 
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.identify(2_u16, nvme.NVME_CNS_NAMESPACE, 1_u32)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(0_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(0_u16)).success?).to_be_true
       expect(ctrl.last_identify_buf[0]).to_eq(64_u8) # NSZE = 64
 
       # 2. Create I/O CQ #1 and I/O SQ #1
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.create_io_cq(3_u16, 1_u16, 16_u16, 0x30000_u64)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(0_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(0_u16)).success?).to_be_true
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.create_io_sq(4_u16, 1_u16, 1_u16, 16_u16, 0x40000_u64)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(0_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(0_u16)).success?).to_be_true
       expect(ctrl.active_sq_count).to_eq(2_u32)
 
       # 3. NVM I/O Write 2 blocks at LBA 4 -> Read back -> Flush -> DSM Deallocate
       wbuf = make_pattern_buf(1024_u64, 0x71_u8)
       ctrl.set_pending_write_data!(wbuf)
       expect(ctrl.submit_cmd!(1_u16, nvme.NvmeSqe.io_write(10_u16, 1_u32, 4_u64, 2_u16)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(1_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(1_u16)).success?).to_be_true
 
       expect(ctrl.submit_cmd!(1_u16, nvme.NvmeSqe.io_read(11_u16, 1_u32, 4_u64, 2_u16)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(1_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(1_u16)).success?).to_be_true
       expect(ctrl.last_read_buf.size).to_eq(1024_u64)
       expect(ctrl.last_read_buf[0]).to_eq(0x71_u8)
       expect(ctrl.last_read_buf[1023]).to_eq(0x70_u8)
 
       expect(ctrl.submit_cmd!(1_u16, nvme.NvmeSqe.io_flush(12_u16, 1_u32)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(1_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(1_u16)).success?).to_be_true
 
       # DSM Deallocate zeroes LBA 4..5
       expect(ctrl.submit_cmd!(1_u16, nvme.NvmeSqe.io_dsm_deallocate(13_u16, 1_u32, 4_u64, 2_u32)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(1_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(1_u16)).success?).to_be_true
 
       expect(ctrl.submit_cmd!(1_u16, nvme.NvmeSqe.io_read(14_u16, 1_u32, 4_u64, 1_u16)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(1_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(1_u16)).success?).to_be_true
       expect(ctrl.last_read_buf[0]).to_eq(0_u8)
 
       # OOB LBA guard returns NVME_SC_LBA_RANGE
       expect(ctrl.submit_cmd!(1_u16, nvme.NvmeSqe.io_read(15_u16, 1_u32, 64_u64, 1_u16)).ok?).to_be_true
-      cqe_oob = ctrl.pop_cqe!(1_u16).unwrap
+      cqe_oob = some!(ctrl.pop_cqe!(1_u16))
       expect(cqe_oob.status_code).to_eq(nvme.NVME_SC_LBA_RANGE)
 
       # 4. Delete CQ while SQ still attached fails; Delete SQ then Delete CQ succeeds
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.delete_io_cq(5_u16, 1_u16)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(0_u16).unwrap.status_code).to_eq(nvme.NVME_SC_CQ_INVALID)
+      expect(some!(ctrl.pop_cqe!(0_u16)).status_code).to_eq(nvme.NVME_SC_CQ_INVALID)
 
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.delete_io_sq(6_u16, 1_u16)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(0_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(0_u16)).success?).to_be_true
       expect(ctrl.submit_cmd!(0_u16, nvme.NvmeSqe.delete_io_cq(7_u16, 1_u16)).ok?).to_be_true
-      expect(ctrl.pop_cqe!(0_u16).unwrap.success?).to_be_true
+      expect(some!(ctrl.pop_cqe!(0_u16)).success?).to_be_true
       expect(ctrl.active_sq_count).to_eq(1_u32)
       expect(ctrl.active_cq_count).to_eq(1_u32)
     end
@@ -745,7 +745,7 @@ describe "STO-06: Changed Block Tracking (CBT) Persistent Dirty Bitmap" do
     expect(vsto.cbt_bit_index(131072_u64, 65536_u64)).to_eq(2_u64)
     expect(vsto.cbt_word_count(16_u64)).to_eq(1_u64)
 
-    mut bm = vsto.DirtyBitmap.create("cbt-root", 1048576_u64, 65536_u64).unwrap
+    mut bm = ok!(vsto.DirtyBitmap.create("cbt-root", 1048576_u64, 65536_u64))
     expect(bm.dirty_block_count).to_eq(0_u64)
 
     # Mark blocks 1..2 (contiguous) and block 10 (isolated)
@@ -766,7 +766,7 @@ describe "STO-06: Changed Block Tracking (CBT) Persistent Dirty Bitmap" do
 
     # Persistent binary encode/decode round-trip
     raw = bm.encode_persistent
-    restored = vsto.DirtyBitmap.decode_persistent("cbt-restored", raw).unwrap
+    restored = ok!(vsto.DirtyBitmap.decode_persistent("cbt-restored", raw))
     expect(restored.dirty_block_count).to_eq(3_u64)
     expect(restored.generation).to_eq(1_u64)
     expect(restored.is_dirty?(655360_u64)).to_be_true

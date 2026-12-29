@@ -373,11 +373,11 @@ describe "Live 4-vCPU SMP Concurrent Execution on /dev/kvm" do
     expect(rc1).to_eq(0_i32)
     expect(rc2).to_eq(0_i32)
     expect(rc3).to_eq(0_i32)
-    expect(vm.mem.read_u32(shared_gpa + 0_u64).unwrap).to_eq(0x4859_0020_u32)
-    expect(vm.mem.read_u32(shared_gpa + 8_u64).unwrap).to_eq(0x4859_0021_u32)
-    expect(vm.mem.read_u32(shared_gpa + 16_u64).unwrap).to_eq(0x4859_0022_u32)
-    expect(vm.mem.read_u32(shared_gpa + 24_u64).unwrap).to_eq(0x4859_0023_u32)
-    expect(vm.mem.read_u32(shared_gpa + 0x40_u64).unwrap).to_eq(4_u32)
+    expect(ok!(vm.mem.read_u32(shared_gpa + 0_u64))).to_eq(0x4859_0020_u32)
+    expect(ok!(vm.mem.read_u32(shared_gpa + 8_u64))).to_eq(0x4859_0021_u32)
+    expect(ok!(vm.mem.read_u32(shared_gpa + 16_u64))).to_eq(0x4859_0022_u32)
+    expect(ok!(vm.mem.read_u32(shared_gpa + 24_u64))).to_eq(0x4859_0023_u32)
+    expect(ok!(vm.mem.read_u32(shared_gpa + 0x40_u64))).to_eq(4_u32)
     vm.shutdown_cleanup!
   end
 end

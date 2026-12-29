@@ -104,7 +104,7 @@ describe "Fast Cold Boot & Live /dev/kvm Snapshot Restore" do
   it "measures microVM cold-boot latency to first 64-bit guest COM1 output on /dev/kvm" do
     t0 = Clock.monotonic_ns
     cfg = vmm.VmConfig.microvm("cold-boot-bench", 1_u32, 64_u64)
-    vm = vmm.VirtualMachine.create(take cfg).unwrap
+    vm = ok!(vmm.VirtualMachine.create(take cfg))
 
     code = Array[UInt8].new
     push_com1_64!(mut code, "MICROVM-BOOT-OK\n")
@@ -125,7 +125,7 @@ describe "Fast Cold Boot & Live /dev/kvm Snapshot Restore" do
     _ = fs.remove_file(snap_path)
 
     # 1. Boot VM #1, execute Stage 1, save sparse snapshot, and DESTROY VM #1
-    snap_json = run_stage1_and_snapshot(snap_path).unwrap
+    snap_json = ok!(run_stage1_and_snapshot(snap_path))
     puts("  [METRIC] capture_live_snapshot=#{snap_json}")
     expect(fs.exists?(snap_path)).to_be_true
     expect(has_substr?(snap_json, "\"capture_us\":")).to_be_true
@@ -133,11 +133,11 @@ describe "Fast Cold Boot & Live /dev/kvm Snapshot Restore" do
     # 2. Create a BRAND-NEW /dev/kvm VM #2 (completely clean zeroed RAM & regs)
     cfg2 = vmm.VmConfig.microvm("snap-dst-vm", 1_u32, 64_u64)
     cfg2.with_hyperbus!(true)
-    vm2 = vmm.VirtualMachine.create(take cfg2).unwrap
-    expect(vm2.mem.read_u64(0x0005_0000_u64).unwrap).to_eq(0_u64)
+    vm2 = ok!(vmm.VirtualMachine.create(take cfg2))
+    expect(ok!(vm2.mem.read_u64(0x0005_0000_u64))).to_eq(0_u64)
 
     # 3. Restore live snapshot into VM #2
-    restore_json = vm2.restore_live_snapshot!(snap_path).unwrap
+    restore_json = ok!(vm2.restore_live_snapshot!(snap_path))
     puts("  [METRIC] restore_live_snapshot=#{restore_json}")
     expect(has_substr?(restore_json, "\"restore_us\":")).to_be_true
     # Post-restore hygiene: HyperBus session_epoch must have bumped from 1 -> 2
@@ -145,14 +145,16 @@ describe "Fast Cold Boot & Live /dev/kvm Snapshot Restore" do
 
     # 4. Resume VM #2 on live /dev/kvm -> executes Stage 2, verifies [0x50000] == RBX, prints AFTER-RESTORE-OK
     expect(vm2.run_loop!(500_u64).ok?).to_be_true
-    expect(vm2.mem.read_u64(0x0005_0000_u64).unwrap).to_eq(0xCAFE_BABE_1234_5678_u64)
+    expect(ok!(vm2.mem.read_u64(0x0005_0000_u64))).to_eq(0xCAFE_BABE_1234_5678_u64)
     expect(vm2.boot_ring.snapshot_string).to_eq("BEFORE-SNAP\nAFTER-RESTORE-OK\n")
 
     # 5. Also verify HyperionCtl `vm.restore` JSON dispatch works cleanly on a 3rd fresh VM
     cfg3 = vmm.VmConfig.microvm("snap-ctl-vm", 1_u32, 64_u64)
-    vm3 = vmm.VirtualMachine.create(take cfg3).unwrap
+    vm3 = ok!(vmm.VirtualMachine.create(take cfg3))
+    _ = control.handle_hyperionctl_json!(mut vm3, "{\"id\":\"p1\",\"op\":\"vm.pause\"}")
     r_ctl = control.handle_hyperionctl_json!(mut vm3, "{\"id\":\"r1\",\"op\":\"vm.restore\",\"path\":\"#{snap_path}\"}")
     expect(has_substr?(r_ctl, "\"ok\":true")).to_be_true
+    _ = control.handle_hyperionctl_json!(mut vm3, "{\"id\":\"res1\",\"op\":\"vm.resume\"}")
     expect(vm3.run_loop!(500_u64).ok?).to_be_true
     expect(vm3.boot_ring.snapshot_string).to_eq("BEFORE-SNAP\nAFTER-RESTORE-OK\n")
 

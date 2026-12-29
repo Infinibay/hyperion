@@ -85,13 +85,13 @@ describe "HW-01: VFIO & iommufd PCIe Passthrough" do
       # Translation inside mapping
       t = c.translate_iova(0x1000_1234_u64)
       expect(t.some?).to_be_true
-      expect(t.unwrap).to_eq(0x7F00_1234_u64)
+      expect(some!(t)).to_eq(0x7F00_1234_u64)
       expect(c.translate_iova(0x2000_0000_u64).none?).to_be_true
 
       # Unmap
       unmapped = c.unmap_dma!(0x1000_0000_u64, 0x20_0000_u64)
       expect(unmapped.ok?).to_be_true
-      expect(unmapped.unwrap).to_eq(0x20_0000_u64)
+      expect(ok!(unmapped)).to_eq(0x20_0000_u64)
       expect(c.dma_mapping_count).to_eq(0_u64)
     end
 
@@ -115,7 +115,7 @@ describe "HW-01: VFIO & iommufd PCIe Passthrough" do
 
       rom_bytes = build_test_option_rom(0x10DE_u16, 0x2684_u16, 3_u8)
       expect(dev.load_option_rom!(rom_bytes).ok?).to_be_true
-      rom = dev.option_rom.unwrap
+      rom = some!(dev.option_rom)
       expect(rom.vendor_id).to_eq(0x10DE_u16)
       expect(rom.device_id).to_eq(0x2684_u16)
       expect(rom.code_type).to_eq(3_u8)
@@ -177,7 +177,7 @@ describe "HW-03: Native PCIe Hotplug Root Port Controller" do
     # Complete hot-unplug (_EJ0)
     unplugged = rp.complete_hot_unplug!
     expect(unplugged.ok?).to_be_true
-    expect(unplugged.unwrap).to_eq("nvme-hot-0")
+    expect(ok!(unplugged)).to_eq("nvme-hot-0")
     expect(rp.state == vfio.HotplugSlotState::Empty).to_be_true
     expect(rp.ej0_invocations).to_eq(1_u64)
     expect(rp.acpi_sta).to_eq(0_u32)
@@ -209,7 +209,7 @@ describe "HW-02: Formally Verified vIOMMU & Intel VT-d DMAR" do
     # Endpoint 10 (domain 1) read succeeds
     tr_ok = viommu.translate!(10_u32, 0x0010_2345_u64, true, false)
     expect(tr_ok.ok?).to_be_true
-    expect(tr_ok.unwrap).to_eq(0x8000_2345_u64)
+    expect(ok!(tr_ok)).to_eq(0x8000_2345_u64)
 
     # Endpoint 10 (domain 1) write to RO mapping faults
     tr_ro = viommu.translate!(10_u32, 0x0010_2345_u64, false, true)
@@ -265,14 +265,14 @@ describe "HW-04: USB 3.x xHCI Controller, Passthrough & USB/IP" do
     # Attach USB 3.0 passthrough device
     p_res = hc.attach_passthrough_device!(2_u8, 5_u8, 0x046D_u16, 0xC52B_u16, 4_u8)
     expect(p_res.ok?).to_be_true
-    expect(p_res.unwrap).to_eq(1_u8)
-    psc_ev = hc.pop_event!.unwrap
+    expect(ok!(p_res)).to_eq(1_u8)
+    psc_ev = some!(hc.pop_event!)
     expect(psc_ev.trb_type).to_eq(xhci.TRB_TYPE_PORT_STATUS_CHG)
 
     # Enable Slot -> Address Device -> Configure Endpoint 3 -> Ring Doorbell -> Disable Slot
     expect(hc.submit_command!(xhci.XhciTrb.make(xhci.TRB_TYPE_ENABLE_SLOT))).to_be_true
     hc.mmio_write32!(xhci.XHCI_DB_BASE, 0_u32) # Host controller doorbell 0
-    ev1 = hc.pop_event!.unwrap
+    ev1 = some!(hc.pop_event!)
     expect(ev1.completion_code).to_eq(xhci.TRB_CC_SUCCESS)
     sid = ev1.slot_id
     expect(sid).to_eq(1_u8)
@@ -280,18 +280,18 @@ describe "HW-04: USB 3.x xHCI Controller, Passthrough & USB/IP" do
 
     expect(hc.submit_command!(xhci.XhciTrb.make(xhci.TRB_TYPE_ADDRESS_DEV, slot_id: sid))).to_be_true
     hc.mmio_write32!(xhci.XHCI_DB_BASE, 0_u32)
-    expect(hc.pop_event!.unwrap.completion_code).to_eq(xhci.TRB_CC_SUCCESS)
+    expect(some!(hc.pop_event!).completion_code).to_eq(xhci.TRB_CC_SUCCESS)
     expect(hc.slot_state(sid) == xhci.SlotState::Addressed).to_be_true
 
     # Configure EP 3 (bit 3 = 0x08)
     expect(hc.submit_command!(xhci.XhciTrb.make(xhci.TRB_TYPE_CONFIG_EP, param: 0x08_u64, slot_id: sid))).to_be_true
     hc.mmio_write32!(xhci.XHCI_DB_BASE, 0_u32)
-    expect(hc.pop_event!.unwrap.completion_code).to_eq(xhci.TRB_CC_SUCCESS)
+    expect(some!(hc.pop_event!).completion_code).to_eq(xhci.TRB_CC_SUCCESS)
     expect(hc.slot_state(sid) == xhci.SlotState::Configured).to_be_true
 
     # Ring doorbell for Slot 1, Endpoint 3
     hc.mmio_write32!(xhci.XHCI_DB_BASE + 4_u64, 3_u32)
-    tev = hc.pop_event!.unwrap
+    tev = some!(hc.pop_event!)
     expect(tev.trb_type).to_eq(xhci.TRB_TYPE_TRANSFER_EVENT)
     expect(tev.completion_code).to_eq(xhci.TRB_CC_SUCCESS)
     expect(hc.irq_count > 0_u64).to_be_true
@@ -301,14 +301,14 @@ describe "HW-04: USB 3.x xHCI Controller, Passthrough & USB/IP" do
     cmd = xhci.UsbIpHeader.cmd_submit(42_u32, 0x0001_0002_u32, 1_u32, 2_u32, 512_u32)
     wire = cmd.encode
     expect(wire.size).to_eq(48_u64)
-    dec = xhci.UsbIpHeader.decode(wire).unwrap
+    dec = ok!(xhci.UsbIpHeader.decode(wire))
     expect(dec.command).to_eq(xhci.USBIP_CMD_SUBMIT)
     expect(dec.seqnum).to_eq(42_u32)
     expect(dec.devid).to_eq(0x0001_0002_u32)
     expect(dec.transfer_buffer_length).to_eq(512_u32)
 
     ret = xhci.UsbIpHeader.ret_submit(42_u32, 0_i32, 512_u32)
-    dec_ret = xhci.UsbIpHeader.decode(ret.encode).unwrap
+    dec_ret = ok!(xhci.UsbIpHeader.decode(ret.encode))
     expect(dec_ret.command).to_eq(xhci.USBIP_RET_SUBMIT)
     expect(dec_ret.actual_length).to_eq(512_u32)
 
@@ -331,8 +331,8 @@ describe "HW-05 & HW-06: VirtioGpu3d, Helios Bridge, Multi-Monitor HDR/VRR & Vir
       16777216_u64, 9_i32
     ).ok?).to_be_true
 
-    f1 = gpu.submit_3d_command!(1_u32, gpu3d.HELIOS_OP_VK_SUBMIT, 0_u64, 256_u32).unwrap
-    f2 = gpu.submit_3d_command!(1_u32, gpu3d.HELIOS_OP_CUDA_LAUNCH, 256_u64, 128_u32).unwrap
+    f1 = ok!(gpu.submit_3d_command!(1_u32, gpu3d.HELIOS_OP_VK_SUBMIT, 0_u64, 256_u32))
+    f2 = ok!(gpu.submit_3d_command!(1_u32, gpu3d.HELIOS_OP_CUDA_LAUNCH, 256_u64, 128_u32))
     expect(f1).to_eq(1_u64)
     expect(f2).to_eq(2_u64)
     expect(gpu.helios_ring.fence_reached?(f2)).to_be_false
@@ -354,7 +354,7 @@ describe "HW-05 & HW-06: VirtioGpu3d, Helios Bridge, Multi-Monitor HDR/VRR & Vir
     expect(gpu.active_scanout_count).to_eq(2_u32)
 
     expect(gpu.set_scanout_hdr10!(0_u32, gpu3d.Hdr10Metadata.hdr10_1000nit).ok?).to_be_true
-    vrr = gpu3d.VrrMetadata.adaptive(48_u32, 144_u32, 120_u32).unwrap
+    vrr = ok!(gpu3d.VrrMetadata.adaptive(48_u32, 144_u32, 120_u32))
     expect(gpu.set_scanout_vrr!(0_u32, vrr).ok?).to_be_true
     expect(gpu3d.VrrMetadata.adaptive(144_u32, 60_u32, 100_u32).err?).to_be_true
     expect(gpu.scanouts[0].hdr.enabled).to_be_true
@@ -363,10 +363,10 @@ describe "HW-05 & HW-06: VirtioGpu3d, Helios Bridge, Multi-Monitor HDR/VRR & Vir
 
   it "runs VirtioVideo paravirtual codec stream lifecycle" do
     mut vid = gpu3d.VirtioVideoDevice.create
-    sid = vid.create_stream!(gpu3d.VideoStreamRole::Decoder, gpu3d.VideoCodecFormat::Av1, 1920_u32, 1080_u32).unwrap
+    sid = ok!(vid.create_stream!(gpu3d.VideoStreamRole::Decoder, gpu3d.VideoCodecFormat::Av1, 1920_u32, 1080_u32))
     expect(vid.queue_input!(sid, gpu3d.VideoFrameBuffer.new(resource_id: 1_u32, timestamp_ns: 16_666_666_u64, data_size: 4096_u32, is_keyframe: true)).ok?).to_be_true
     expect(vid.queue_input!(sid, gpu3d.VideoFrameBuffer.new(resource_id: 2_u32, timestamp_ns: 33_333_333_u64, data_size: 2048_u32, is_keyframe: false)).ok?).to_be_true
-    expect(vid.drain_stream!(sid).unwrap).to_eq(2_u64)
+    expect(ok!(vid.drain_stream!(sid))).to_eq(2_u64)
     expect(vid.stream_frames_processed(sid)).to_eq(2_u64)
     expect(vid.destroy_stream!(sid).ok?).to_be_true
     expect(vid.queue_input!(sid, gpu3d.VideoFrameBuffer.new(resource_id: 3_u32, timestamp_ns: 50_000_000_u64, data_size: 1024_u32, is_keyframe: false)).err?).to_be_true

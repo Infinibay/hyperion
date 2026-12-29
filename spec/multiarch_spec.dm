@@ -82,14 +82,14 @@ describe "CPU-04 ARM64 (aarch64) KVM Machine Architecture" do
     it "routes SPIs to target vCPUs and delivers PL011 TX/RX with PrimeCell IDs" do
       gic_res = arm64.GicV3Controller.create(4_u32, max_spis: 64_u32)
       expect(gic_res.ok?).to_be_true
-      mut gic = gic_res.unwrap
+      mut gic = ok!(gic_res)
       expect(gic.gicr_region_size).to_eq(4_u64 * arm64.ARM64_GICR_STRIDE)
       expect(gic.mmio_read_gicd(0xFFE8_u64)).to_eq(0x30_u32)
 
       expect(gic.enable_spi!(1_u32, 2_u32)).to_be_ok_eq(33_u32)
       raised = gic.raise_spi!(1_u32)
       expect(raised.ok?).to_be_true
-      expect(raised.unwrap).to_be_some_eq(2_u32)
+      expect(ok!(raised)).to_be_some_eq(2_u32)
       expect(gic.acknowledge_highest_for_vcpu!(0_u32).none?).to_be_true
       expect(gic.acknowledge_highest_for_vcpu!(2_u32)).to_be_some_eq(33_u32)
       expect(gic.acknowledge_highest_for_vcpu!(2_u32).none?).to_be_true
@@ -114,12 +114,12 @@ describe "CPU-04 ARM64 (aarch64) KVM Machine Architecture" do
       fx = Factory.build(MultiArchVmFixture)
       layout_res = arm64.Arm64MachineLayout.create(fx.vcpus, fx.ram_bytes)
       expect(layout_res.ok?).to_be_true
-      layout = layout_res.unwrap
+      layout = ok!(layout_res)
 
       dtb = arm64.build_arm64_dtb(layout)
       parsed_res = arm64.verify_fdt_binary(dtb)
       expect(parsed_res.ok?).to_be_true
-      parsed = parsed_res.unwrap
+      parsed = ok!(parsed_res)
       expect(parsed.magic).to_eq(arm64.FDT_MAGIC)
       expect(parsed.version).to_eq(17_u32)
       expect(parsed.totalsize.to_u64).to_eq(dtb.size)
@@ -165,7 +165,7 @@ describe "CPU-04 RISC-V 64 (riscv64) KVM Machine Architecture" do
     it "arbitrates PLIC priorities, delivers AIA MSIs, and emulates 16550 UART TX/RX" do
       plic_res = riscv.PlicController.create(32_u32)
       expect(plic_res.ok?).to_be_true
-      mut plic = plic_res.unwrap
+      mut plic = ok!(plic_res)
 
       expect(plic.set_priority!(10_u32, 3_u32).ok?).to_be_true
       expect(plic.set_priority!(12_u32, 7_u32).ok?).to_be_true
@@ -182,7 +182,7 @@ describe "CPU-04 RISC-V 64 (riscv64) KVM Machine Architecture" do
 
       aia_res = riscv.AiaImsicController.create(4_u32)
       expect(aia_res.ok?).to_be_true
-      mut aia = aia_res.unwrap
+      mut aia = ok!(aia_res)
       expect(aia.deliver_msi!(2_u32, 42_u32)).to_be_ok_eq(0x2800_2000_u64)
       expect(aia.msi_count(2_u32)).to_eq(1_u64)
       expect(aia.deliver_msi!(2_u32, 0_u32).err?).to_be_true
@@ -202,13 +202,13 @@ describe "CPU-04 RISC-V 64 (riscv64) KVM Machine Architecture" do
       fx = MultiArchVmFixture.factory(:large_smp)
       desc_res = riscv.SbiBootDescriptor.create(fx.vcpus, fx.ram_bytes, intc_mode: riscv.RiscvIntcMode::AiaImsic)
       expect(desc_res.ok?).to_be_true
-      desc = desc_res.unwrap
+      desc = ok!(desc_res)
       expect(desc.kernel_entry_gpa).to_eq(0x8020_0000_u64)
 
       dtb = riscv.build_riscv_dtb(desc)
       parsed_res = arm64.verify_fdt_binary(dtb)
       expect(parsed_res.ok?).to_be_true
-      expect(parsed_res.unwrap.magic).to_eq(riscv.FDT_MAGIC)
+      expect(ok!(parsed_res).magic).to_eq(riscv.FDT_MAGIC)
       expect(riscv.riscv_fdt_bounds_valid?(desc.fdt_gpa, dtb.size, desc.ram_base, desc.ram_size)).to_be_true
     end
   end

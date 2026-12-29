@@ -12,6 +12,7 @@
 module HyperionVfio
 
 import std.os.sys
+import kvm_abi as abi
 
 # ============================================================================
 # Linux VFIO & iommufd Ioctl Constants (<linux/vfio.h>, <linux/iommufd.h>)
@@ -379,16 +380,16 @@ impl VfioContainer
   end
 
   pub def open_legacy -> Result[VfioContainer, String]
-    fd = match sys.open("/dev/vfio/vfio", sys.O_RDWR | sys.O_CLOEXEC, 0_u32)
-      when Ok(f)  then f
-      when Err(e) then return Err("failed to open /dev/vfio/vfio: #{e}")
+    fd = abi.open_rw("/dev/vfio/vfio")
+    if fd < 0_i32
+      return Err("failed to open /dev/vfio/vfio: errno #{-fd}")
     end
-    ver = match sys.ioctl_u64(fd, VFIO_GET_API_VERSION, 0_u64)
-      when Ok(v)  then v.to_u32
-      when Err(e)
-        _ = sys.close(fd)
-        return Err("VFIO_GET_API_VERSION failed: #{e}")
+    ver_rc = abi.kvm_ioctl_val(fd, VFIO_GET_API_VERSION, 0_u64)
+    if ver_rc < 0_i32
+      _ = abi.close_fd(fd)
+      return Err("VFIO_GET_API_VERSION failed: errno #{-ver_rc}")
     end
+    ver = ver_rc.to_u32
     Ok(VfioContainer.new(
       backend: IommuBackend::LegacyVfioType1,
       container_fd: fd,
@@ -402,9 +403,9 @@ impl VfioContainer
   end
 
   pub def open_iommufd -> Result[VfioContainer, String]
-    fd = match sys.open("/dev/iommu", sys.O_RDWR | sys.O_CLOEXEC, 0_u32)
-      when Ok(f)  then f
-      when Err(e) then return Err("failed to open /dev/iommu: #{e}")
+    fd = abi.open_rw("/dev/iommu")
+    if fd < 0_i32
+      return Err("failed to open /dev/iommu: errno #{-fd}")
     end
     mut alloc = IommuIoasAlloc.new(
       size: Mem.size_of[IommuIoasAlloc]().to_u32,
@@ -413,7 +414,7 @@ impl VfioContainer
     )
     rc = sys.ioctl_ptr(fd, IOMMU_IOAS_ALLOC, Mem.addr_of(mut alloc))
     if rc.err?
-      _ = sys.close(fd)
+      _ = abi.close_fd(fd)
       return Err("IOMMU_IOAS_ALLOC failed")
     end
     Ok(VfioContainer.new(
@@ -434,7 +435,7 @@ impl VfioContainer
       mut cfd_arg = VfioFdArg.new(fd: @container_fd)
       rc = sys.ioctl_ptr(group_fd, VFIO_GROUP_SET_CONTAINER, Mem.addr_of(mut cfd_arg))
       return Err("VFIO_GROUP_SET_CONTAINER failed") if rc.err?
-      _ = sys.ioctl_u64(@container_fd, VFIO_SET_IOMMU, VFIO_TYPE1v2_IOMMU)
+      _ = abi.kvm_ioctl_val(@container_fd, VFIO_SET_IOMMU, VFIO_TYPE1v2_IOMMU)
     end
     @group_fds.push!(group_fd)
     Ok(Unit)
@@ -667,8 +668,8 @@ impl VfioPciDevice
   pub def reset_flr! -> Result[Unit, String]
     return Err("device does not support Function Level Reset") unless @flr_supported
     if !@dry_run && @device_fd >= 0_i32
-      rc = sys.ioctl_u64(@device_fd, VFIO_DEVICE_RESET, 0_u64)
-      return Err("VFIO_DEVICE_RESET failed") if rc.err?
+      rc = abi.kvm_ioctl_val(@device_fd, VFIO_DEVICE_RESET, 0_u64)
+      return Err("VFIO_DEVICE_RESET failed") if rc < 0_i32
     end
     @flr_count += 1_u64
     i = 0_u64
