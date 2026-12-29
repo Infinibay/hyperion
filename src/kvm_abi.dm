@@ -183,6 +183,11 @@ pub const KVM_EXIT_X86_WRMSR: UInt32 = 30_u32
 pub const KVM_EXIT_IO_IN: UInt8 = 0_u8
 pub const KVM_EXIT_IO_OUT: UInt8 = 1_u8
 
+# KVM_EXIT_SYSTEM_EVENT types (<linux/kvm.h>)
+pub const KVM_SYSTEM_EVENT_SHUTDOWN: UInt32 = 1_u32
+pub const KVM_SYSTEM_EVENT_RESET: UInt32 = 2_u32
+pub const KVM_SYSTEM_EVENT_CRASH: UInt32 = 3_u32
+
 # Exact byte offsets inside Linux x86-64 `struct kvm_run`
 pub const KVM_RUN_OFF_IMMEDIATE_EXIT: UInt64 = 1_u64
 pub const KVM_RUN_OFF_EXIT_REASON: UInt64 = 8_u64
@@ -197,6 +202,7 @@ pub const KVM_RUN_OFF_MMIO_LEN: UInt64 = 48_u64
 pub const KVM_RUN_OFF_MMIO_IS_WRITE: UInt64 = 52_u64
 pub const KVM_RUN_OFF_FAIL_ENTRY_REASON: UInt64 = 32_u64
 pub const KVM_RUN_OFF_INTERNAL_SUBERROR: UInt64 = 32_u64
+pub const KVM_RUN_OFF_SYSTEM_EVENT_TYPE: UInt64 = 32_u64
 
 # ============================================================================
 # Formally Verified Linux `_IOC` Request Encoder & Civil UTC Date Kernel
@@ -1261,6 +1267,10 @@ pub def kvm_run_internal_suberror(run_ptr: RawPtr) -> UInt32
   mem_read_u32(run_ptr, KVM_RUN_OFF_INTERNAL_SUBERROR)
 end
 
+pub def kvm_run_system_event_type(run_ptr: RawPtr) -> UInt32
+  mem_read_u32(run_ptr, KVM_RUN_OFF_SYSTEM_EVENT_TYPE)
+end
+
 # ============================================================================
 # Pure-Demantoid TAP, Vhost, VFIO, CPU Pinning, Unix Socket & UTC Clock
 # ============================================================================
@@ -1752,6 +1762,10 @@ pub def fd_write_all(fd: Int32, data: Bytes) -> Int32
       elsif e == EAGAIN && eagain_retries < 64_i32
         eagain_retries += 1_i32
         next
+      elsif e == EAGAIN && written > 0_u64
+        # Return partial sent byte count before -EAGAIN so callers advance their TX buffer
+        # instead of re-sending already-delivered bytes.
+        return written.to_i32
       else
         err = if e > 0_i32 then 0_i32 - e else -5_i32 end
         return err
@@ -1786,6 +1800,10 @@ pub def fd_write_bytes(fd: Int32, data: Array[UInt8]) -> Int32
       elsif e == EAGAIN && eagain_retries < 64_i32
         eagain_retries += 1_i32
         next
+      elsif e == EAGAIN && written > 0_u64
+        # Return partial sent byte count before -EAGAIN so callers advance their TX buffer
+        # instead of re-sending already-delivered bytes.
+        return written.to_i32
       else
         err = if e > 0_i32 then 0_i32 - e else -5_i32 end
         return err

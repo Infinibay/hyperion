@@ -694,6 +694,7 @@ pub struct VirtualMachine
   pci_gsi_level: Array[Bool]
   last_hfb0_seq: UInt64
   uefi_booted: Bool
+  vcpus_drained: Bool
   last_error: String
   exit_profiler: obs.VmExitProfiler
   boot_ring: obs.BootRingBuffer
@@ -1217,15 +1218,11 @@ impl VirtualMachine
         _ = device_bus.register_mmio!("hyperion-ivshmem-#{s_dev_idx}", h_ctrl, IVSHMEM_BAR0_SIZE, DEV_KIND_IVSHMEM, s_dev_idx, 0_u8, true)
         device_bus.register_irq_route!("hyperion-ivshmem-#{s_dev_idx}", s_dev_idx, h_irq.to_u32, 0_u16, pci.pci_bdf(0_u64, h_slot.to_u64, 0_u64).to_u16)
         # Map existing external SHM file as MAP_SHARED KVM memslot (NEVER O_TRUNC!)
-        mapped_id: UInt32 = 0_u32
-        is_mapped = false
-        match mem.map_external_shm!(sspec.path, h_shm, h_dev.shm_size, false)
-          when Ok(mres)
-            _ = try vm.set_user_memory_region!(mres.slot_id, 0_u32, mres.gpa, mres.size, mres.userspace_addr)
-            mapped_id = mres.slot_id
-            is_mapped = true
-          when Err(_) then nil
-        end
+        # Fail cleanly instead of silently exposing an unbacked IVSHMEM BAR2 to the guest.
+        mres = try mem.map_external_shm!(sspec.path, h_shm, h_dev.shm_size, false)
+        _ = try vm.set_user_memory_region!(mres.slot_id, 0_u32, mres.gpa, mres.size, mres.userspace_addr)
+        mapped_id = mres.slot_id
+        is_mapped = true
         shm_devices.push!(take h_dev)
         shm_slot_ids.push!(mapped_id)
         shm_mapped.push!(is_mapped)
@@ -1399,6 +1396,7 @@ impl VirtualMachine
       pci_gsi_level: take gsi_levels,
       last_hfb0_seq: 0_u64,
       uefi_booted: false,
+      vcpus_drained: true,
       last_error: "".to_string,
       exit_profiler: exit_profiler,
       boot_ring: boot_ring,
@@ -2550,8 +2548,23 @@ impl VirtualMachine
         Ok(false)
 
       when VcpuExit::SystemEvent
-        @state = VmRunState::ResetRequested
-        Ok(false)
+        ev_type = kvm_abi.kvm_run_system_event_type(@vcpus[0].run_ptr)
+        if ev_type == kvm_abi.KVM_SYSTEM_EVENT_SHUTDOWN
+          @stats.exits_shutdown += 1_u64
+          @state = VmRunState::PowerOff
+          Ok(false)
+        elsif ev_type == kvm_abi.KVM_SYSTEM_EVENT_RESET
+          @state = VmRunState::ResetRequested
+          Ok(false)
+        elsif ev_type == kvm_abi.KVM_SYSTEM_EVENT_CRASH
+          @state = VmRunState::Faulted
+          @last_error = "KVM_EXIT_SYSTEM_EVENT crash (type=3)"
+          Err(@last_error)
+        else
+          @state = VmRunState::Faulted
+          @last_error = "KVM_EXIT_SYSTEM_EVENT unknown type=#{ev_type}"
+          Err(@last_error)
+        end
 
       when VcpuExit::Intr
         Ok(true)
@@ -2676,8 +2689,23 @@ impl VirtualMachine
       @state = VmRunState::PowerOff
       return 0_i32
     elsif reason == KVM_EXIT_SYSTEM_EVENT
-      @state = VmRunState::ResetRequested
-      return 0_i32
+      ev_type = kvm_abi.kvm_run_system_event_type(rptr)
+      if ev_type == kvm_abi.KVM_SYSTEM_EVENT_SHUTDOWN
+        @stats.exits_shutdown += 1_u64
+        @state = VmRunState::PowerOff
+        return 0_i32
+      elsif ev_type == kvm_abi.KVM_SYSTEM_EVENT_RESET
+        @state = VmRunState::ResetRequested
+        return 0_i32
+      elsif ev_type == kvm_abi.KVM_SYSTEM_EVENT_CRASH
+        @state = VmRunState::Faulted
+        @last_error = "KVM_EXIT_SYSTEM_EVENT crash (type=3)"
+        return -1_i32
+      else
+        @state = VmRunState::Faulted
+        @last_error = "KVM_EXIT_SYSTEM_EVENT unknown type=#{ev_type}"
+        return -1_i32
+      end
     elsif reason == KVM_EXIT_INTR || reason == KVM_EXIT_HYPERV || reason == KVM_EXIT_IOAPIC_EOI
       if @state == VmRunState::Running || @state == VmRunState::Paused
         return 1_i32

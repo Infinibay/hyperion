@@ -1203,8 +1203,13 @@ impl VirtioBlk
       if @ejected || !@image.open? || hdr_desc.is_write? || hdr_desc.len < 16_u32 || !status_desc.is_write? || status_desc.len < 1_u32
         status = VIRTIO_BLK_S_IOERR
       else
-        req_type = mem.read_u32(hdr_desc.addr) ?? 0xFFFFFFFF_u32
-        sector = mem.read_u64(hdr_desc.addr + 8_u64) ?? 0_u64
+        req_type_opt = mem.read_u32(hdr_desc.addr)
+        sector_opt = mem.read_u64(hdr_desc.addr + 8_u64)
+        if req_type_opt.none? || sector_opt.none?
+          status = VIRTIO_BLK_S_IOERR
+        else
+        req_type = req_type_opt
+        sector = sector_opt
         last_data_idx = chain.descs.size - 1_u64
 
         if req_type == VIRTIO_BLK_T_IN
@@ -1321,8 +1326,14 @@ impl VirtioBlk
               s_i = 0_u64
               while s_i < seg_count
                 seg_addr = d.addr + s_i * 16_u64
-                seg_sec = mem.read_u64(seg_addr) ?? 0_u64
-                seg_num = mem.read_u32(seg_addr + 8_u64) ?? 0_u32
+                seg_sec_opt = mem.read_u64(seg_addr)
+                seg_num_opt = mem.read_u32(seg_addr + 8_u64)
+                if seg_sec_opt.none? || seg_num_opt.none?
+                  status = VIRTIO_BLK_S_IOERR
+                  break
+                end
+                seg_sec = seg_sec_opt
+                seg_num = seg_num_opt
                 off_opt = vq_sector_byte_offset(seg_sec, @capacity_bytes)
                 byte_len = seg_num.to_u64 * 512_u64
                 if off_opt.none?
@@ -1356,6 +1367,7 @@ impl VirtioBlk
           end
         else
           status = VIRTIO_BLK_S_UNSUPP
+        end
         end
       end
 
@@ -2123,6 +2135,15 @@ impl VirtioChannel
     wrc = kvm_abi.fd_write_bytes(cfd, @ports[idx].guest_to_host)
     if wrc == 0_i32
       @ports[idx].guest_to_host = Array[UInt8].new
+    elsif wrc > 0_i32
+      sent = wrc.to_u64
+      mut rem_buf = Array[UInt8].new
+      ri = sent
+      while ri < @ports[idx].guest_to_host.size
+        rem_buf.push!(@ports[idx].guest_to_host[ri])
+        ri += 1_u64
+      end
+      @ports[idx].guest_to_host = take rem_buf
     elsif wrc != -11_i32
       _ = kvm_abi.close_fd(cfd)
       @ports[idx].client_fd = -1_i32

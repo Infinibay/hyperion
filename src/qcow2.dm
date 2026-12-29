@@ -386,6 +386,10 @@ impl ImageLayer
         _ = kvm_abi.close_fd(fd)
         return Err("qcow2 image '#{img_path}' is marked CORRUPT")
       end
+      if !read_only && (incompat & QCOW2_INCOMPAT_DIRTY) != 0_u64
+        _ = kvm_abi.close_fd(fd)
+        return Err("qcow2 image '#{img_path}' has INCOMPAT_DIRTY set; refcounts must be rebuilt before read-write open")
+      end
       # Reject unsupported incompatible features (external data file, zstd compression, extended L2)
       unsupported = incompat & (QCOW2_INCOMPAT_DIRTY ^ 0xFFFF_FFFF_FFFF_FFFF_u64)
       if unsupported != 0_u64
@@ -603,6 +607,18 @@ impl ImageLayer
     end
   end
 
+  def inc_refcount!(host_cluster: UInt64) -> Bool
+    return false if @rb_entries < 64_u64
+    rt_idx = qcow2_reftable_index(host_cluster, @rb_entries)
+    return false if rt_idx >= @refcount_table.size
+    rb_off = @refcount_table[rt_idx] & QCOW_REFTABLE_MASK
+    return false if rb_off == 0_u64
+    cur = get_refcount(host_cluster)
+    max_rc = if @refcount_bits >= 64_u64 then UInt64::MAX else (1_u64 << @refcount_bits) - 1_u64 end
+    return false if cur >= max_rc
+    write_refcount_in_block!(rb_off, host_cluster, cur + 1_u64)
+  end
+
   def dec_refcount!(host_cluster: UInt64)
     return if @rb_entries < 64_u64
     rt_idx = qcow2_reftable_index(host_cluster, @rb_entries)
@@ -697,6 +713,28 @@ impl ImageLayer
       when Err(_)
         None
     end
+  end
+
+  # Increment refcounts for every host cluster touched by a compressed cluster (used during shared L2 CoW)
+  def retain_compressed_cluster!(l2_entry: UInt64) -> Bool
+    x = 62_u64 - (@cluster_bits - 8_u64)
+    coff_mask = (1_u64 << x) - 1_u64
+    csec_bits = 62_u64 - x
+    csec_mask = (1_u64 << csec_bits) - 1_u64
+
+    coffset = l2_entry & coff_mask
+    nb_csectors_minus1 = (l2_entry >> x) & csec_mask
+    csize = (nb_csectors_minus1 + 1_u64) * 512_u64 - (coffset & 511_u64)
+    return true if csize == 0_u64
+
+    first_c = coffset / @cluster_size
+    last_c = (coffset + csize - 1_u64) / @cluster_size
+    c = first_c
+    while c <= last_c
+      return false unless inc_refcount!(c)
+      c += 1_u64
+    end
+    true
   end
 
   # Decrement refcounts for every host cluster touched by a compressed cluster
@@ -1124,11 +1162,32 @@ impl BlockImage
         @layers[0].l1_table[l1_i] = new_l1_ent
         l2_off = new_l2
       elsif (l1_ent & QCOW_OFLAG_COPIED) == 0_u64
-        # Shared L2 table (from snapshot): CoW clone the L2 table (clearing COPIED on child entries? wait: if L2 is shared,
-        # its refcount >= 2; clone L2, increment refcounts of its data clusters? Rare snapshot case -> copy L2 safely)
-        old_l2_buf = match pread_exact_buf(@layers[0].fd, l2_off, csize)
+        # Shared L2 table (from snapshot): CoW clone the L2 table.
+        # Increment refcounts of every referenced data cluster in old_l2_buf and clear
+        # QCOW_OFLAG_COPIED on all copied entries before writing new_l2.
+        mut old_l2_buf = match pread_exact_buf(@layers[0].fd, l2_off, csize)
           when Some(b) then b
           when None    then return false
+        end
+        clear_copied_mask = QCOW_OFLAG_COPIED ^ 0xFFFF_FFFF_FFFF_FFFF_u64
+        ei = 0_u64
+        while ei < l2_ents
+          ent = be_u64(old_l2_buf, ei * 8_u64)
+          if ent != 0_u64
+            if (ent & QCOW_OFLAG_COMPRESSED) != 0_u64
+              return false unless @layers[0].retain_compressed_cluster!(ent)
+            else
+              data_off = ent & QCOW_OFFSET_MASK
+              if data_off != 0_u64
+                return false unless @layers[0].inc_refcount!(data_off / csize)
+              end
+            end
+            new_ent = ent & clear_copied_mask
+            if new_ent != ent
+              put_be_u64!(mut old_l2_buf, ei * 8_u64, new_ent)
+            end
+          end
+          ei += 1_u64
         end
         new_l2 = match @layers[0].alloc_cluster!(false)
           when Some(o) then o

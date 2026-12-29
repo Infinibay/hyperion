@@ -379,15 +379,14 @@ pub def hv_cpuid_supports_synic?(hv_entries: Array[kvm_abi.KvmCpuidEntry2]) -> B
   end
 end
 
-pub def build_cpuid_with_hv_entries(
-  sys: kvm.KvmSystem,
+pub def filter_cpuid_entries(
+  host_entries: Array[kvm_abi.KvmCpuidEntry2],
   topo: CpuTopology,
   hv: HypervConfig,
   caps: kvm.KvmCaps,
   hv_supported: Array[kvm_abi.KvmCpuidEntry2],
   brand_string: StrView = "Hyperion Virtual CPU"
 ) -> Array[kvm_abi.KvmCpuidEntry2]
-  host_entries = sys.supported_cpuid(512_u32)
   out = Array[kvm_abi.KvmCpuidEntry2].new
 
   brand = if brand_string.empty? then "Hyperion Virtual CPU" else brand_string end
@@ -411,6 +410,13 @@ pub def build_cpuid_with_hv_entries(
   emitted_brand4 = false
   max_basic_leaf = 0_u32
   max_ext_leaf = 0_u32
+  is_amd_vendor = match find_cpuid_leaf(host_entries, 0x00000000_u32)
+    when Some(l0)
+      # "AuthenticAMD": EBX="Auth", EDX="enti", ECX="cAMD"
+      l0.ebx == 0x68747541_u32 && l0.edx == 0x69746E65_u32 && l0.ecx == 0x444D4163_u32
+    when None
+      false
+  end
 
   i = 0_u64
   while i < host_entries.size
@@ -447,6 +453,22 @@ pub def build_cpuid_with_hv_entries(
       # Set EDX bit 28 (HTT) when SMP > 1 so OS reads EBX[23:16] logical processor count
       new_edx = if vcpu_cnt_clamped > 1_u32 then e.edx | 0x1000_0000_u32 else e.edx end
       out.push!(make_cpuid_entry(fn_num, e.index, e.flags, e.eax, new_ebx, new_ecx, new_edx))
+    elsif fn_num == 0x00000004_u32
+      # Intel Deterministic Cache Parameters: align EAX[25:14] (max addressable logical IDs sharing
+      # cache - 1) and EAX[31:26] (max addressable core IDs per package - 1) with guest topology.
+      cache_type = e.eax & 0x1F_u32
+      if cache_type != 0_u32
+        cache_level = (e.eax >> 5_u32) & 0x07_u32
+        sharing = if cache_level >= 3_u32 then eff_logical else tpc_clamped end
+        sharing_clamped = if sharing == 0_u32 then 1_u32 elsif sharing > 4096_u32 then 4096_u32 else sharing end
+        cores_clamped = if topo.cores_per_socket == 0_u32 then 1_u32 elsif topo.cores_per_socket > 64_u32 then 64_u32 else topo.cores_per_socket end
+        lo14 = e.eax & 0x3FFF_u32
+        hi6 = cores_clamped - 1_u32
+        new_eax = pack_amd_8000001d_eax(lo14, sharing_clamped, hi6)
+        out.push!(make_cpuid_entry(fn_num, e.index, e.flags, new_eax, e.ebx, e.ecx, e.edx))
+      else
+        out.push!(e)
+      end
     elsif fn_num == 0x0000000B_u32
       # Emit complete 3-subleaf Extended Topology Enumeration once (KVM_GET_SUPPORTED_CPUID
       # often returns only idx=0 on AMD hosts, omitting idx=1 Core level which caused Linux
@@ -476,11 +498,16 @@ pub def build_cpuid_with_hv_entries(
       out.push!(make_brand_leaf(0x80000004_u32, brand, 8_u64))
       emitted_brand4 = true
     elsif fn_num == 0x80000008_u32
-      # AMD Extended Address Size & Core Count: preserve EAX (phys/virt addr bits) & EBX (features),
-      # set ECX[7:0] = NC (vcpu_count - 1) and ECX[15:12] = ApicIdSize (core_shift) for 1-socket SMP.
-      ecx_hi16 = (e.ecx >> 16_u32) & 0xFFFF_u32
-      new_ecx = pack_amd_80000008_ecx(ecx_hi16, vcpu_cnt_clamped, amd_apic_bits_clamped)
-      out.push!(make_cpuid_entry(fn_num, e.index, e.flags, e.eax, e.ebx, new_ecx, e.edx))
+      if is_amd_vendor
+        # AMD Extended Address Size & Core Count: preserve EAX (phys/virt addr bits) & EBX (features),
+        # set ECX[7:0] = NC (vcpu_count - 1) and ECX[15:12] = ApicIdSize (core_shift) for 1-socket SMP.
+        ecx_hi16 = (e.ecx >> 16_u32) & 0xFFFF_u32
+        new_ecx = pack_amd_80000008_ecx(ecx_hi16, vcpu_cnt_clamped, amd_apic_bits_clamped)
+        out.push!(make_cpuid_entry(fn_num, e.index, e.flags, e.eax, e.ebx, new_ecx, e.edx))
+      else
+        # On non-AMD (Intel) hosts, CPUID 0x80000008.ECX is reserved; preserve host value untouched.
+        out.push!(e)
+      end
     elsif fn_num == 0x8000001D_u32
       # AMD Extended Cache Properties: align NumSharingCache (EAX[25:14]) with guest topology
       cache_type = e.eax & 0x1F_u32
@@ -683,6 +710,27 @@ pub def build_cpuid_with_hv_entries(
   out
 end
 
+pub def build_cpuid_with_hv_entries(
+  sys: kvm.KvmSystem,
+  topo: CpuTopology,
+  hv: HypervConfig,
+  caps: kvm.KvmCaps,
+  hv_supported: Array[kvm_abi.KvmCpuidEntry2],
+  brand_string: StrView = "Hyperion Virtual CPU"
+) -> Array[kvm_abi.KvmCpuidEntry2]
+  host_entries = sys.supported_cpuid(512_u32)
+  filter_cpuid_entries(host_entries, topo, hv, caps, hv_supported, brand_string: brand_string)
+end
+
+pub def apply_synic_enable_result(hv: HypervConfig, synic2_enabled: Bool) -> HypervConfig
+  mut out = hv
+  if !synic2_enabled
+    out.synic = false
+    out.stimer = false
+  end
+  out
+end
+
 pub def build_cpuid(
   sys: kvm.KvmSystem,
   topo: CpuTopology,
@@ -709,10 +757,13 @@ pub def configure_vcpu_cpuid!(
     Array[kvm_abi.KvmCpuidEntry2].new
   end
 
-  if hv.enabled && hv.synic && (caps.hyperv_synic2 || hv_cpuid_supports_synic?(hv_supported))
-    _ = vcpu.enable_cap(KVM_CAP_HYPERV_SYNIC2.to_u32, 0_u64, 0_u64)
+  synic2_ok = if hv.enabled && hv.synic && (caps.hyperv_synic2 || hv_cpuid_supports_synic?(hv_supported))
+    vcpu.enable_cap(KVM_CAP_HYPERV_SYNIC2.to_u32, 0_u64, 0_u64).ok?
+  else
+    false
   end
-  entries = build_cpuid_with_hv_entries(sys, topo, hv, caps, hv_supported, brand_string: brand_string)
+  effective_hv = apply_synic_enable_result(hv, synic2_ok)
+  entries = build_cpuid_with_hv_entries(sys, topo, effective_hv, caps, hv_supported, brand_string: brand_string)
   vcpu.set_cpuid2(entries)
 end
 

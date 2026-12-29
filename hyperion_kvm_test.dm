@@ -123,9 +123,15 @@ def test_live_vm_virtio_blk_and_hyperionctl
   test.eq!(kvm_abi.ftruncate_fd(fd, 131072), 0_i32)
   _ = kvm_abi.close_fd(fd)
 
+  tmp_shm = "/tmp/hyperion_kvm_e2e_ivshmem.shm"
+  sfd = kvm_abi.open_create_rw(tmp_shm, 0x180_u32)
+  test.true!(sfd >= 0_i32, "create temp SHM for live VM")
+  test.eq!(kvm_abi.ftruncate_fd(sfd, 1048576), 0_i32)
+  _ = kvm_abi.close_fd(sfd)
+
   cfg = vmm.VmConfig.new_default("kvm-e2e-vm", 2_u32, 64_u64)
   cfg.add_disk!(tmp_disk, "e2e-disk0", "writeback")
-  cfg.add_shm_device!("/dev/shm/hyperion/e2e.shm", 256_u64, "shm0")
+  cfg.add_shm_device!(tmp_shm, 1_u64, "shm0")
   cfg.with_vsock!(55_u32)
   vm = test.ok!(vmm.VirtualMachine.create(take cfg))
 
@@ -211,6 +217,7 @@ def test_live_vm_virtio_blk_and_hyperionctl
 
   vm.blk_devices[0].close!
   _ = fs.remove_file(tmp_disk)
+  _ = fs.remove_file(tmp_shm)
   puts("  [ok] Live KVM VirtualMachine + VirtIO-blk DMA + 8/8 HyperionCtl commands")
 end
 

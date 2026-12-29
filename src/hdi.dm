@@ -1011,6 +1011,7 @@ impl HdiImage
       slot_b = sb.serialize
       _ = linux_pwritev2_ptr(meta_fd, slot_b.as_ptr, HDI_SLOT_SIZE, 0_u64, RWF_ATOMIC)
       _ = linux_pwritev2_ptr(meta_fd, slot_b.as_ptr, HDI_SLOT_SIZE, HDI_SLOT_SIZE, RWF_ATOMIC)
+      _ = linux_fdatasync(meta_fd)
     else
       if !pwrite_exact(meta_fd, slot_bytes.as_ptr, HDI_SLOT_SIZE, 0_u64) ||
          !pwrite_exact(meta_fd, slot_bytes.as_ptr, HDI_SLOT_SIZE, HDI_SLOT_SIZE)
@@ -1089,6 +1090,26 @@ impl HdiImage
       end
     end
 
+    # Validate superblock geometry & bitmap sizes against virtual_size (fail closed on corrupt metadata)
+    if sb.virtual_size < 4096_u64 || sb.virtual_size > 1_099_511_627_776_u64
+      _ = kvm_abi.close_fd(meta_fd)
+      return Err("HDI superblock virtual_size=#{sb.virtual_size} out of valid range")
+    end
+    expected_cbt = hdi_cbt_bitmap_bytes(sb.virtual_size, sb.cbt_granularity.to_u64)
+    if sb.cbt_bytes != expected_cbt || sb.cbt_offset < HDI_META_HEADER_BYTES
+      _ = kvm_abi.close_fd(meta_fd)
+      return Err("HDI superblock CBT layout invalid (cbt_offset=#{sb.cbt_offset}, cbt_bytes=#{sb.cbt_bytes}, expected=#{expected_cbt})")
+    end
+    if sb.tier_mode == HDI_TIER_EXTENT_DELTA
+      if sb.presence_bytes != expected_cbt || sb.presence_offset < HDI_META_HEADER_BYTES
+        _ = kvm_abi.close_fd(meta_fd)
+        return Err("HDI superblock Tier-2 presence layout invalid (presence_offset=#{sb.presence_offset}, presence_bytes=#{sb.presence_bytes}, expected=#{expected_cbt})")
+      end
+    elsif sb.presence_bytes != 0_u64 && sb.presence_bytes != expected_cbt
+      _ = kvm_abi.close_fd(meta_fd)
+      return Err("HDI superblock presence_bytes=#{sb.presence_bytes} does not match expected #{expected_cbt}")
+    end
+
     dpath = data_path_for(meta_path)
     data_fd = if read_only then kvm_abi.open_ro(dpath) else kvm_abi.open_existing_rw(dpath) end
     if data_fd < 0_i32
@@ -1111,13 +1132,23 @@ impl HdiImage
     # Load CBT dirty bitmap
     mut cbt = Array[UInt8].new
     cbt.resize!(sb.cbt_bytes)
-    _ = pread_exact(meta_fd, cbt.as_mut_ptr, sb.cbt_bytes, sb.cbt_offset)
+    if !pread_exact(meta_fd, cbt.as_mut_ptr, sb.cbt_bytes, sb.cbt_offset)
+      if base_fd >= 0_i32 then _ = kvm_abi.close_fd(base_fd) end
+      _ = kvm_abi.close_fd(data_fd)
+      _ = kvm_abi.close_fd(meta_fd)
+      return Err("failed to read HDI CBT bitmap")
+    end
 
     # Load Tier-2 presence bitmap if present
     mut pres = Array[UInt8].new
     if sb.presence_bytes > 0_u64
       pres.resize!(sb.presence_bytes)
-      _ = pread_exact(meta_fd, pres.as_mut_ptr, sb.presence_bytes, sb.presence_offset)
+      if !pread_exact(meta_fd, pres.as_mut_ptr, sb.presence_bytes, sb.presence_offset)
+        if base_fd >= 0_i32 then _ = kvm_abi.close_fd(base_fd) end
+        _ = kvm_abi.close_fd(data_fd)
+        _ = kvm_abi.close_fd(meta_fd)
+        return Err("failed to read HDI presence bitmap")
+      end
     end
 
     rw_hints = if !read_only
@@ -1183,6 +1214,8 @@ impl HdiImage
       return false unless pwrite_exact(@meta_fd, @presence_bitmap.as_ptr, @presence_bitmap.size, @sb.presence_offset)
       @presence_dirty = false
     end
+    # Ensure metadata payload (bitmaps/snapshot records) is durable BEFORE flipping the superblock slot
+    return false unless linux_fdatasync(@meta_fd)
 
     next_gen = @sb.generation + 1_u64
     @sb.generation = next_gen
@@ -1192,7 +1225,7 @@ impl HdiImage
     if @atomic_meta_writes
       rc = linux_pwritev2_ptr(@meta_fd, slot_bytes.as_ptr, HDI_SLOT_SIZE, slot_off, RWF_ATOMIC)
       if rc == HDI_SLOT_SIZE.to_i64
-        return true
+        return linux_fdatasync(@meta_fd)
       end
       @atomic_meta_writes = false
     end
@@ -1316,31 +1349,49 @@ impl HdiImage
     pread_into_ptr!(offset, dst_ptr, len)
   end
 
+  # In Tier-2 Extent-Delta mode, before mutating (writing, discarding, or zeroing) a range
+  # `[offset, offset + len)`, CoW-copy any partially-touched granularity blocks that are not
+  # yet present in `@data_fd` from `@base_data_fd` so untouched bytes in those blocks are preserved.
+  def cow_copy_tier2_edges!(offset: UInt64, len: UInt64) -> Bool
+    return true if @tier1_fast || len == 0_u64
+    g = @sb.cbt_granularity.to_u64
+    first_blk = hdi_cbt_block_index(offset, g)
+    last_blk = hdi_cbt_block_index(offset + len - 1_u64, g)
+
+    first_base = first_blk * g
+    first_rem = if @sb.virtual_size > first_base then @sb.virtual_size - first_base else 0_u64 end
+    first_len = if first_rem < g then first_rem else g end
+    first_partial = (offset % g) != 0_u64 || (first_blk == last_blk && len < first_len)
+    if !presence_bit_set?(first_blk) && first_partial && first_len > 0_u64
+      mut tmp = Array[UInt8].new
+      tmp.resize!(first_len)
+      return false unless pread_exact(@base_data_fd, tmp.as_mut_ptr, first_len, first_base)
+      return false unless pwrite_exact(@data_fd, tmp.as_ptr, first_len, first_base)
+    end
+
+    if last_blk != first_blk && !presence_bit_set?(last_blk)
+      last_base = last_blk * g
+      last_rem = if @sb.virtual_size > last_base then @sb.virtual_size - last_base else 0_u64 end
+      last_len = if last_rem < g then last_rem else g end
+      last_end = offset + len
+      last_partial = last_end < last_base + last_len
+      if last_partial && last_len > 0_u64
+        mut tmp2 = Array[UInt8].new
+        tmp2.resize!(last_len)
+        return false unless pread_exact(@base_data_fd, tmp2.as_mut_ptr, last_len, last_base)
+        return false unless pwrite_exact(@data_fd, tmp2.as_ptr, last_len, last_base)
+      end
+    end
+    true
+  end
+
   pub def pwrite_from_ptr!(offset: UInt64, src_ptr: RawPtr, len: UInt64) -> Bool
     return false unless open?
     return false if @read_only
     return true if len == 0_u64
     return false unless hdi_io_in_bounds?(offset, len, @sb.virtual_size)
 
-    # In Tier-2 Extent-Delta mode, if writing a partial granularity block that is not
-    # yet present in delta, copy the untouched bytes from base first (CoW at 64 KiB).
-    if !@tier1_fast
-      g = @sb.cbt_granularity.to_u64
-      first_blk = hdi_cbt_block_index(offset, g)
-      last_blk = hdi_cbt_block_index(offset + len - 1_u64, g)
-      if !presence_bit_set?(first_blk) && ((offset % g) != 0_u64 || len < g)
-        mut tmp = Array[UInt8].new
-        tmp.resize!(g)
-        _ = pread_exact(@base_data_fd, tmp.as_mut_ptr, g, first_blk * g)
-        _ = pwrite_exact(@data_fd, tmp.as_ptr, g, first_blk * g)
-      end
-      if last_blk != first_blk && !presence_bit_set?(last_blk) && (((offset + len) % g) != 0_u64)
-        mut tmp2 = Array[UInt8].new
-        tmp2.resize!(g)
-        _ = pread_exact(@base_data_fd, tmp2.as_mut_ptr, g, last_blk * g)
-        _ = pwrite_exact(@data_fd, tmp2.as_ptr, g, last_blk * g)
-      end
-    end
+    return false unless cow_copy_tier2_edges!(offset, len)
 
     # 1:1 Direct write into data plane!
     return false unless pwrite_exact(@data_fd, src_ptr, len, offset)
@@ -1354,6 +1405,8 @@ impl HdiImage
     return false if @read_only
     return true if len == 0_u64
     return false unless hdi_io_in_bounds?(offset, len, @sb.virtual_size)
+
+    return false unless cow_copy_tier2_edges!(offset, len)
 
     rc = linux_fallocate(@data_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, len)
     if rc == 0_i32
@@ -1370,6 +1423,8 @@ impl HdiImage
     return false if @read_only
     return true if len == 0_u64
     return false unless hdi_io_in_bounds?(offset, len, @sb.virtual_size)
+
+    return false unless cow_copy_tier2_edges!(offset, len)
 
     rc = linux_fallocate(@data_fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, offset, len)
     if rc == 0_i32
@@ -1413,10 +1468,51 @@ impl HdiImage
     _ = flush!
 
     dst_path = if clone_meta_path.empty? then snap_path_for(@meta_path, snap_name) else clone_meta_path.to_string end
-    # Create a CoW snapshot image backed by / cloned from this image
-    mut snap_img = try HdiImage.create(dst_path, @sb.virtual_size, @meta_path, @sb.sector_size, @sb.cbt_granularity)
-    _ = snap_img.flush!
-    snap_img.close!
+    # Create an independent point-in-time snapshot:
+    # - On Tier-1 with FICLONE support, kernel O(1) CoW reflink gives an isolated data plane.
+    # - If FICLONE fails (Tier-2 FS like ext4/tmpfs) or parent is already Tier-2, materialize a
+    #   standalone sparse copy into the snapshot's own data file so subsequent live writes to
+    #   `@meta_path.data` can NEVER corrupt the snapshot!
+    mut need_copy = !@tier1_fast
+    if @tier1_fast
+      mut snap_img = try HdiImage.create(dst_path, @sb.virtual_size, @meta_path, @sb.sector_size, @sb.cbt_granularity)
+      if snap_img.tier_mode == HDI_TIER_REFLINK
+        _ = snap_img.flush!
+        snap_img.close!
+      else
+        snap_img.close!
+        need_copy = true
+      end
+    end
+
+    if need_copy
+      mut snap_img = try HdiImage.create(dst_path, @sb.virtual_size, "", @sb.sector_size, @sb.cbt_granularity)
+      chunk_sz = 65536_u64
+      mut copy_buf = Array[UInt8].new
+      copy_buf.resize!(chunk_sz)
+      off = 0_u64
+      while off < @sb.virtual_size
+        rem = @sb.virtual_size - off
+        n = if rem < chunk_sz then rem else chunk_sz end
+        if !pread_into_ptr!(off, copy_buf.as_mut_ptr, n)
+          snap_img.close!
+          return Err("failed to read source data while creating HDI snapshot '#{snap_name}'")
+        end
+        if !buffer_all_zero_simd?(copy_buf.as_ptr, n)
+          if !pwrite_exact(snap_img.data_fd_raw, copy_buf.as_ptr, n, off)
+            snap_img.close!
+            return Err("failed to write snapshot data for HDI snapshot '#{snap_name}'")
+          end
+        end
+        off += n
+      end
+      if !linux_fdatasync(snap_img.data_fd_raw)
+        snap_img.close!
+        return Err("failed to fdatasync HDI snapshot data for '#{snap_name}'")
+      end
+      _ = snap_img.flush!
+      snap_img.close!
+    end
 
     sid = (@sb.snap_count + 1_u64).to_u32
     now_ms = Clock.now_ms
@@ -1449,8 +1545,12 @@ impl HdiImage
       j += 1_u64
     end
 
-    _ = pwrite_exact(@meta_fd, rec.as_ptr, HDI_SNAP_RECORD_SIZE, rec_off)
+    if !pwrite_exact(@meta_fd, rec.as_ptr, HDI_SNAP_RECORD_SIZE, rec_off)
+      @sb.snap_count -= 1_u64
+      return Err("failed to write HDI snapshot record")
+    end
     if !commit_superblock!
+      @sb.snap_count -= 1_u64
       return Err("failed to commit HDI superblock after snapshot")
     end
 
@@ -1463,30 +1563,108 @@ impl HdiImage
     ))
   end
 
-  # Online grow-only resize (updates data plane & CBT bitmap + atomic superblock commit)
+  # Online grow-only resize (crash-safe: relocates resized CBT, presence bitmap & snapshot table
+  # to non-overlapping offsets + fdatasync BEFORE committing the next ping-pong superblock slot).
   pub def resize!(new_size: UInt64) -> Result[Unit, String]
     return Err("HDI image is closed or read-only") if !open? || @read_only
     return Err("HDI resize cannot shrink below #{@sb.virtual_size}") if new_size < @sb.virtual_size
     return Err("HDI resize exceeds 1 TiB verified bound") if new_size > 1_099_511_627_776_u64
     return Ok(Unit) if new_size == @sb.virtual_size
 
+    new_cbt_bytes = hdi_cbt_bitmap_bytes(new_size, @sb.cbt_granularity.to_u64)
+    snap_bytes_len = @sb.snap_count * HDI_SNAP_RECORD_SIZE
+
+    # Step 1: Load existing snapshot records BEFORE modifying metadata layout
+    mut snap_buf = Array[UInt8].new
+    if snap_bytes_len > 0_u64
+      snap_buf.resize!(snap_bytes_len)
+      if !pread_exact(@meta_fd, snap_buf.as_mut_ptr, snap_bytes_len, @sb.snap_table_offset)
+        return Err("failed to read existing HDI snapshot table before resize")
+      end
+    end
+
+    # Step 2: Grow data plane
     if kvm_abi.ftruncate_fd(@data_fd, new_size.to_i64) < 0_i32
       return Err("failed to resize HDI data plane to #{new_size} bytes")
     end
-    new_cbt_bytes = hdi_cbt_bitmap_bytes(new_size, @sb.cbt_granularity.to_u64)
-    if new_cbt_bytes > @cbt_bitmap.size
-      @cbt_bitmap.resize!(new_cbt_bytes)
-      @cbt_dirty = true
+    _ = linux_fdatasync(@data_fd)
+
+    # Step 3: If bitmap byte size grew, write resized bitmaps & snapshot table to non-overlapping
+    # offsets and fdatasync BEFORE updating superblock pointers (so the previous superblock slot
+    # remains 100% valid if power fails before commit_superblock! completes).
+    if new_cbt_bytes > @sb.cbt_bytes
+      mut new_cbt = Array[UInt8].new
+      new_cbt.resize!(new_cbt_bytes)
+      ci = 0_u64
+      while ci < @cbt_bitmap.size && ci < new_cbt_bytes
+        new_cbt[ci] = @cbt_bitmap[ci]
+        ci += 1_u64
+      end
+
+      new_pres_bytes = if @sb.presence_bytes > 0_u64 || @sb.tier_mode == HDI_TIER_EXTENT_DELTA
+        new_cbt_bytes
+      else
+        0_u64
+      end
+      mut new_pres = Array[UInt8].new
+      if new_pres_bytes > 0_u64
+        new_pres.resize!(new_pres_bytes)
+        pi = 0_u64
+        while pi < @presence_bitmap.size && pi < new_pres_bytes
+          new_pres[pi] = @presence_bitmap[pi]
+          pi += 1_u64
+        end
+      end
+
+      mut old_end = HDI_META_HEADER_BYTES
+      cbt_end = @sb.cbt_offset + @sb.cbt_bytes
+      if cbt_end > old_end then old_end = cbt_end end
+      pres_end = @sb.presence_offset + @sb.presence_bytes
+      if pres_end > old_end then old_end = pres_end end
+      snap_end = @sb.snap_table_offset + snap_bytes_len
+      if snap_end > old_end then old_end = snap_end end
+
+      new_cbt_off = ((old_end + 4095_u64) / 4096_u64) * 4096_u64
+      new_pres_off = new_cbt_off + new_cbt_bytes
+      new_snap_off = new_pres_off + new_pres_bytes
+      new_meta_len = new_snap_off + snap_bytes_len
+
+      if kvm_abi.ftruncate_fd(@meta_fd, new_meta_len.to_i64) < 0_i32
+        return Err("failed to extend HDI metadata file to #{new_meta_len} bytes")
+      end
+      if !pwrite_exact(@meta_fd, new_cbt.as_ptr, new_cbt_bytes, new_cbt_off)
+        return Err("failed to write resized HDI CBT bitmap")
+      end
+      if new_pres_bytes > 0_u64
+        if !pwrite_exact(@meta_fd, new_pres.as_ptr, new_pres_bytes, new_pres_off)
+          return Err("failed to write resized HDI presence bitmap")
+        end
+      end
+      if snap_bytes_len > 0_u64
+        if !pwrite_exact(@meta_fd, snap_buf.as_ptr, snap_bytes_len, new_snap_off)
+          return Err("failed to relocate HDI snapshot table")
+        end
+      end
+      if !linux_fdatasync(@meta_fd)
+        return Err("failed to fdatasync resized HDI metadata before superblock commit")
+      end
+
+      @cbt_bitmap = take new_cbt
+      @cbt_dirty = false
+      if new_pres_bytes > 0_u64
+        @presence_bitmap = take new_pres
+        @presence_dirty = false
+      end
+      @sb.virtual_size = new_size
+      @sb.cbt_offset = new_cbt_off
+      @sb.cbt_bytes = new_cbt_bytes
+      @sb.presence_offset = new_pres_off
+      @sb.presence_bytes = new_pres_bytes
+      @sb.snap_table_offset = new_snap_off
+    else
+      @sb.virtual_size = new_size
     end
-    @sb.virtual_size = new_size
-    @sb.cbt_bytes = new_cbt_bytes
-    @sb.presence_offset = @sb.cbt_offset + new_cbt_bytes
-    if @sb.presence_bytes > 0_u64
-      @presence_bitmap.resize!(new_cbt_bytes)
-      @sb.presence_bytes = new_cbt_bytes
-      @presence_dirty = true
-    end
-    @sb.snap_table_offset = @sb.presence_offset + @sb.presence_bytes
+
     return Err("failed to commit resized HDI superblock") unless commit_superblock!
     Ok(Unit)
   end
@@ -1730,6 +1908,19 @@ impl HdiImage
   pub def uring_write_slice!(mut ring: io_uring.LiveIoUring, offsets: Array[UInt64], start_idx: UInt64, count: UInt64, buf: Array[UInt8], fixed_fd_idx: Int32 = -1_i32, rw_flags: UInt32 = 0_u32) -> Result[UInt32, String]
     return Err("HDI image is closed or read-only") if !open? || @read_only
     return Ok(0_u32) if count == 0_u64
+
+    # Skip io_uring direct fast path in Tier-2 Extent-Delta mode so partial-block CoW is preserved
+    if !@tier1_fast
+      i = 0_u64
+      while i < count
+        off = offsets[start_idx + i]
+        return Err("HDI Tier-2 write out of bounds") unless hdi_io_in_bounds?(off, buf.size, @sb.virtual_size)
+        return Err("HDI Tier-2 pwrite failed at offset #{off}") unless pwrite_from_ptr!(off, buf.as_ptr, buf.size)
+        i += 1_u64
+      end
+      return Ok(count.to_u32)
+    end
+
     addr = kvm_abi.ptr_to_u64(buf.as_ptr)
     len = buf.size.to_u32
     fd_arg = if fixed_fd_idx >= 0_i32 then fixed_fd_idx else @data_fd end
@@ -1750,7 +1941,14 @@ impl HdiImage
           if cqe.res < 0_i32
             return Err("io_uring write CQE error: #{cqe.res}")
           end
-          mark_range_dirty!(offsets[start_idx + j], buf.size)
+          if cqe.res.to_u64 != buf.size
+            return Err("io_uring short write CQE: wrote #{cqe.res} of #{buf.size} bytes")
+          end
+          if cqe.user_data == 0_u64 || cqe.user_data > count
+            return Err("io_uring invalid write CQE user_data: #{cqe.user_data}")
+          end
+          req_idx = cqe.user_data - 1_u64
+          mark_range_dirty!(offsets[start_idx + req_idx], buf.size)
           completed += 1_u32
         when None
           return Err("io_uring short CQE completion")
@@ -1764,6 +1962,19 @@ impl HdiImage
   pub def uring_read_slice!(mut ring: io_uring.LiveIoUring, offsets: Array[UInt64], start_idx: UInt64, count: UInt64, mut buf: Array[UInt8], fixed_fd_idx: Int32 = -1_i32, rw_flags: UInt32 = 0_u32) -> Result[UInt32, String]
     return Err("HDI image is closed") unless open?
     return Ok(0_u32) if count == 0_u64
+
+    # Skip io_uring direct fast path in Tier-2 Extent-Delta mode so presence-bitmap dispatch runs
+    if !@tier1_fast
+      i = 0_u64
+      while i < count
+        off = offsets[start_idx + i]
+        return Err("HDI Tier-2 read out of bounds") unless hdi_io_in_bounds?(off, buf.size, @sb.virtual_size)
+        return Err("HDI Tier-2 pread failed at offset #{off}") unless pread_into_ptr!(off, buf.as_mut_ptr, buf.size)
+        i += 1_u64
+      end
+      return Ok(count.to_u32)
+    end
+
     addr = kvm_abi.ptr_to_u64(buf.as_mut_ptr)
     len = buf.size.to_u32
     fd_arg = if fixed_fd_idx >= 0_i32 then fixed_fd_idx else @data_fd end
@@ -1783,6 +1994,9 @@ impl HdiImage
         when Some(cqe)
           if cqe.res < 0_i32
             return Err("io_uring read CQE error: #{cqe.res}")
+          end
+          if cqe.res.to_u64 != buf.size
+            return Err("io_uring short read CQE: read #{cqe.res} of #{buf.size} bytes")
           end
           completed += 1_u32
         when None

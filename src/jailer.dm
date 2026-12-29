@@ -133,6 +133,7 @@ pub const SYS_EPOLL_WAIT: UInt32     = 232_u32
 pub const SYS_EPOLL_CTL: UInt32      = 233_u32
 pub const SYS_OPENAT: UInt32         = 257_u32
 pub const SYS_EPOLL_PWAIT: UInt32    = 281_u32
+pub const SYS_FALLOCATE: UInt32      = 285_u32
 pub const SYS_EVENTFD2: UInt32       = 290_u32
 pub const SYS_ACCEPT4: UInt32        = 288_u32
 pub const SYS_GETRANDOM: UInt32      = 318_u32
@@ -322,6 +323,7 @@ impl SeccompBuilder
         push_unique_u32!(mut @syscalls, SYS_FSYNC)
         push_unique_u32!(mut @syscalls, SYS_LSEEK)
         push_unique_u32!(mut @syscalls, SYS_FSTAT)
+        push_unique_u32!(mut @syscalls, SYS_FALLOCATE)
         push_unique_u32!(mut @syscalls, SYS_IO_URING_ENTER)
       when DeviceCapability::VirtioNet
         push_unique_u32!(mut @syscalls, SYS_READ)

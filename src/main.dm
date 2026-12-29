@@ -347,8 +347,14 @@ def run_tpm2_selftest -> Result[String, String]
 end
 
 def run_hyperionctl_selftest -> Result[String, String]
+  shm_path = "/tmp/hyperion_selftest_ctl.shm"
+  sfd = kvm_abi.open_create_rw(shm_path, 0x180_u32)
+  if sfd >= 0_i32
+    _ = kvm_abi.ftruncate_fd(sfd, 1048576)
+    _ = kvm_abi.close_fd(sfd)
+  end
   cfg = vmm.VmConfig.new_default("selftest-ctl", 2_u32, 64_u64)
-  cfg.add_shm_device!("/dev/shm/hyperion/selftest.shm", 256_u64, "shm0")
+  cfg.add_shm_device!(shm_path, 1_u64, "shm0")
   cfg.with_vsock!(42_u32)
   vm = try vmm.VirtualMachine.create(take cfg)
 
@@ -377,8 +383,10 @@ def run_hyperionctl_selftest -> Result[String, String]
     return Err("HyperionCtl vm.balloon failed: #{r5}")
   end
   if !("\"ok\":true" in r6) || !("\"ok\":true" in r7) || !("\"sci_signaled\":true" in r8)
+    _ = fs.remove_file(shm_path)
     return Err("HyperionCtl input/stats/powerdown failed")
   end
+  _ = fs.remove_file(shm_path)
   Ok("8/8 HyperionCtl JSON commands PASS (protocol=hyperionctl/1.0)")
 end
 
@@ -802,17 +810,14 @@ def vcpu_worker_loop!(
 ) -> Int32
   my_tid = kvm_abi.gettid.to_int
   my_pth = kvm_abi.pthread_self
+  mtx_box[0].lock!
   if vcpu_idx < pthread_ids.size
     pthread_ids[vcpu_idx].store!(my_pth.to_int)
   end
-  mtx_box[0].lock!
   if vcpu_idx < vm_box[0].vcpu_thread_ids.size
     vm_box[0].vcpu_thread_ids[vcpu_idx] = my_tid
   end
-  mtx_box[0].unlock!
-
   # Apply host CPU pinning if configured for this vCPU
-  mtx_box[0].lock!
   pin_cpu: Int32 = if vcpu_idx < vm_box[0].config.cpu_pinning.size
     vm_box[0].config.cpu_pinning[vcpu_idx]
   else
@@ -830,6 +835,13 @@ def vcpu_worker_loop!(
     end
 
     in_kvm_box[0].fetch_add!(1)
+    # Re-check stop/pause AFTER incrementing in_kvm_box (Dekker fence against drain race)
+    if stop_box[0].load != 0 || pause_box[0].load != 0
+      in_kvm_box[0].fetch_sub!(1)
+      break if stop_box[0].load != 0
+      Clock.sleep_ms(2)
+      next
+    end
     run_rc = kvm_abi.kvm_run(vcpu_fd)
     in_kvm_box[0].fetch_sub!(1)
 
@@ -855,6 +867,17 @@ def vcpu_worker_loop!(
     end
     mtx_box[0].unlock!
   end
+
+  # Clear pthread_id under mtx_box[0] BEFORE thread exit so wake_all_vcpus! never invokes
+  # pthread_kill() on an exited pthread_t (POSIX UB).
+  mtx_box[0].lock!
+  if vcpu_idx < pthread_ids.size
+    pthread_ids[vcpu_idx].store!(0)
+  end
+  if vcpu_idx < vm_box[0].vcpu_thread_ids.size
+    vm_box[0].vcpu_thread_ids[vcpu_idx] = 0
+  end
+  mtx_box[0].unlock!
   0_i32
 end
 
@@ -893,7 +916,7 @@ def run_io_reactor!(
 
     st = vm_box[0].state
     if st == VmRunState::Paused
-      if pause_box[0].load == 0
+      if pause_box[0].load == 0 || !vm_box[0].vcpus_drained
         pause_box[0].store!(1)
         wake_all_vcpus!(vm_box, pthread_ids)
         # Wait until all vCPU threads exit KVM_RUN (releasing kernel vcpu->mutex)
@@ -908,9 +931,11 @@ def run_io_reactor!(
           p_tries += 1_u64
         end
         mtx_box[0].lock!
+        vm_box[0].vcpus_drained = in_kvm_box[0].load == 0
       end
     elsif st == VmRunState::Running
       if pause_box[0].load != 0 && reset_box[0].load == 0
+        vm_box[0].vcpus_drained = false
         vi = 0_u64
         while vi < vm_box[0].vcpus.size
           vm_box[0].vcpus[vi].set_immediate_exit!(false)
@@ -1106,7 +1131,9 @@ def run_vm_session!(
     pi += 1_u64
   end
 
+  vm_box[0].vcpus_drained = false
   _ = run_vcpu_tree!(0_u64, total_vcpus, vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids)
+  vm_box[0].vcpus_drained = true
 
   final_state = vm_box[0].state
   was_uefi = vm_box[0].uefi_booted

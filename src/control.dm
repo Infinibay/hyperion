@@ -672,6 +672,9 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       HyperionCtlResponse.success(req.id, jb.finish_object!)
 
     when HyperionCtlCommand::VmSnapshot(snap_id, out_path)
+      if vm.state != VmRunState::Paused || !vm.vcpus_drained
+        return HyperionCtlResponse.failure(req.id, "vm.snapshot requires VM to be paused and all vCPUs drained (call vm.pause first)")
+      end
       match vm.capture_live_snapshot!(snap_id, out_path)
         when Ok(payload)
           HyperionCtlResponse.success(req.id, payload, "SNAPSHOT_SAVED", payload)
@@ -680,6 +683,9 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       end
 
     when HyperionCtlCommand::VmRestore(snap_path)
+      if vm.state != VmRunState::Paused || !vm.vcpus_drained
+        return HyperionCtlResponse.failure(req.id, "vm.restore requires VM to be paused and all vCPUs drained (call vm.pause first)")
+      end
       match vm.restore_live_snapshot!(snap_path)
         when Ok(payload)
           HyperionCtlResponse.success(req.id, payload, "SNAPSHOT_RESTORED", payload)
@@ -1097,8 +1103,14 @@ end
 
 pub def run_selftest_hyperionctl_socket -> Result[String, String]
   sock_path = "/tmp/hyperion_selftest_ctl.sock"
+  shm_path = "/tmp/hyperion_selftest_sock.shm"
+  sfd = kvm_abi.open_create_rw(shm_path, 0x180_u32)
+  if sfd >= 0_i32
+    _ = kvm_abi.ftruncate_fd(sfd, 1048576)
+    _ = kvm_abi.close_fd(sfd)
+  end
   cfg = vmm.VmConfig.new_default("selftest-sock-ctl", 2_u32, 64_u64)
-  cfg.add_shm_device!("/dev/shm/hyperion/sock-test.shm", 512_u64, "shm0")
+  cfg.add_shm_device!(shm_path, 1_u64, "shm0")
   cfg.with_vsock!(77_u32)
   vm = try vmm.VirtualMachine.create(take cfg)
   server = try HyperionCtlServer.bind(sock_path, 8_i32, vm.config.vm_id)
@@ -1121,6 +1133,7 @@ pub def run_selftest_hyperionctl_socket -> Result[String, String]
 
   client.close!
   server.close!
+  _ = kvm_abi.unlink_path(shm_path)
 
   if !("\"event\":\"HELLO\"" in hello) || !("hyperionctl/1.0" in hello)
     return Err("socket HELLO greeting mismatch: #{hello}")

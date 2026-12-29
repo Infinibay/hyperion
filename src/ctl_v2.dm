@@ -672,6 +672,7 @@ impl ManagedDiskImage
   # Persists new backing file path directly into the on-disk QCOW2 v3 header.
   pub def rebase!(new_backing: StrView) -> Result[Unit, String]
     return Err("RAW images cannot be rebased") if @format == DiskImageFormat::ImgRaw
+    return Err("HDI images cannot be rebased via QCOW2 header rewrite") if @format == DiskImageFormat::ImgHdi
     return Err("disk image '#{@path}' does not exist") unless fs.exists?(@path)
     bbytes = new_backing.as_bytes
     return Err("backing path too long (>4096 bytes)") if bbytes.size > 4096_u64
