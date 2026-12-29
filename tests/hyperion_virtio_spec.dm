@@ -364,6 +364,55 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
     expect(gpu.irq_asserted?).to_be_true
     expect(gpu.config_read(0_u64, 4_u32)).to_eq(virtio.VIRTIO_GPU_EVENT_DISPLAY.to_u64)
 
+    # DPMS blank regression (#214): SET_SCANOUT(non-zero) latches has_owned_scanout?
+    # so SET_SCANOUT(0) NEVER re-enables Bochs-VBE stale UEFI/efifb sync; only VM reset clears it!
+    expect(gpu.has_owned_scanout?).to_be_false
+    expect(virtio.bochs_vbe_allowed?(gpu.scanout.resource_id, gpu.has_owned_scanout?, true)).to_be_true
+
+    # 1. Create 2D resource id=1 (64x64)
+    h.ok_unit!(mem.write_u32!(greq, virtio.VIRTIO_GPU_CMD_RESOURCE_CREATE_2D))
+    h.ok_unit!(mem.write_u32!(greq + 24_u64, 1_u32))  # resource_id
+    h.ok_unit!(mem.write_u32!(greq + 28_u64, 1_u32))  # B8G8R8A8_UNORM
+    h.ok_unit!(mem.write_u32!(greq + 32_u64, 64_u32)) # width
+    h.ok_unit!(mem.write_u32!(greq + 36_u64, 64_u32)) # height
+    h.vq_write_desc!(mut mem, gd, 0_u16, greq, 40_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, gd, 1_u16, grsp, 24_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ga, 2_u16, 0_u16, 3_u16)
+    expect(gpu.process_controlq!(span)).to_eq(1_u32)
+    expect(mem.read_u32(grsp)).to_be_ok_eq(virtio.VIRTIO_GPU_RESP_OK_NODATA)
+
+    # 2. SET_SCANOUT(resource_id = 1) -> latches scanout ownership
+    h.ok_unit!(mem.write_u32!(greq, virtio.VIRTIO_GPU_CMD_SET_SCANOUT))
+    h.ok_unit!(mem.write_u32!(greq + 24_u64, 0_u32))  # x
+    h.ok_unit!(mem.write_u32!(greq + 28_u64, 0_u32))  # y
+    h.ok_unit!(mem.write_u32!(greq + 32_u64, 64_u32)) # w
+    h.ok_unit!(mem.write_u32!(greq + 36_u64, 64_u32)) # h
+    h.ok_unit!(mem.write_u32!(greq + 40_u64, 0_u32))  # scanout_id
+    h.ok_unit!(mem.write_u32!(greq + 44_u64, 1_u32))  # resource_id = 1
+    h.vq_write_desc!(mut mem, gd, 0_u16, greq, 48_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, gd, 1_u16, grsp, 24_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, ga, 3_u16, 0_u16, 4_u16)
+    expect(gpu.process_controlq!(span)).to_eq(1_u32)
+    expect(mem.read_u32(grsp)).to_be_ok_eq(virtio.VIRTIO_GPU_RESP_OK_NODATA)
+    expect(gpu.scanout.resource_id).to_eq(1_u32)
+    expect(gpu.has_owned_scanout?).to_be_true
+    expect(virtio.bochs_vbe_allowed?(gpu.scanout.resource_id, gpu.has_owned_scanout?, true)).to_be_false
+
+    # 3. DPMS blank: SET_SCANOUT(resource_id = 0) -> scanout clears, latch STAYS true -> Bochs-VBE stays blocked!
+    h.ok_unit!(mem.write_u32!(greq + 44_u64, 0_u32))  # resource_id = 0 (DPMS Off)
+    h.vq_publish_avail!(mut mem, ga, 4_u16, 0_u16, 5_u16)
+    expect(gpu.process_controlq!(span)).to_eq(1_u32)
+    expect(mem.read_u32(grsp)).to_be_ok_eq(virtio.VIRTIO_GPU_RESP_OK_NODATA)
+    expect(gpu.scanout.resource_id).to_eq(0_u32)
+    expect(gpu.scanout.enabled).to_be_false
+    expect(gpu.has_owned_scanout?).to_be_true
+    expect(virtio.bochs_vbe_allowed?(gpu.scanout.resource_id, gpu.has_owned_scanout?, true)).to_be_false
+
+    # 4. Full VM reset clears the latch cleanly so UEFI Bochs-VBE can render next boot
+    gpu.reset_scanout_ownership!
+    expect(gpu.has_owned_scanout?).to_be_false
+    expect(virtio.bochs_vbe_allowed?(gpu.scanout.resource_id, gpu.has_owned_scanout?, true)).to_be_true
+
     mem.close!
   end
 end

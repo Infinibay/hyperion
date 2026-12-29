@@ -3256,6 +3256,20 @@ pub struct VirtioGpu2d
   last_flush_w: UInt32
   last_flush_h: UInt32
   flush_count: UInt64
+  has_owned_scanout: Bool
+end
+
+# Formally verified Bochs-VBE fallback gate: once VirtIO-GPU has owned the primary
+# scanout at least once since VM reset, DPMS screen blank (`SET_SCANOUT(0)`) must
+# NEVER fall back to stale boot-time UEFI/efifb Bochs-VBE VRAM.
+pub verified total def bochs_vbe_allowed?(
+  gpu_scanout_res: UInt32,
+  gpu_has_owned_scanout: Bool,
+  bochs_enabled: Bool
+) -> res: Bool
+  ensures res == (bochs_enabled && gpu_scanout_res == 0_u32 && !gpu_has_owned_scanout)
+
+  bochs_enabled && gpu_scanout_res == 0_u32 && !gpu_has_owned_scanout
 end
 
 def make_gpu_ctrl_hdr(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UInt32) -> Array[UInt8]
@@ -3393,8 +3407,19 @@ impl VirtioGpu2d
       last_flush_y: 0_u32,
       last_flush_w: 0_u32,
       last_flush_h: 0_u32,
-      flush_count: 0_u64
+      flush_count: 0_u64,
+      has_owned_scanout: false
     )
+  end
+
+  pub def has_owned_scanout? -> Bool = @has_owned_scanout
+
+  # Called ONLY on full VM reset so UEFI/OVMF Bochs-VBE can render the next boot
+  # until the newly booted OS activates VirtIO-GPU again.
+  pub def reset_scanout_ownership!
+    @has_owned_scanout = false
+    @scanout.enabled = false
+    @scanout.resource_id = 0_u32
   end
 
   pub def resource_count -> UInt64
@@ -3735,6 +3760,7 @@ impl VirtioGpu2d
               @scanout.y = ry
               @scanout.width = rw
               @scanout.height = rh
+              @has_owned_scanout = true
               resp = make_gpu_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id)
             end
           end

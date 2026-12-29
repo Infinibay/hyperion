@@ -2807,14 +2807,14 @@ impl VirtualMachine
   # Polls host-side background I/O (HDA audio DMA, Bochs-VBE -> HFB0, TAP RX, channels, vsock, HPET).
   # Returns the new HFB0 frame_seq if a new frame was published (else 0).
   pub def prepare_bochs_sync_plan -> fb_shm.BochsSyncPlan
-    if @hfb0_devices.size == 0_u64 || @gpu2d.scanout.resource_id != 0_u32 || !@bochs_vbe.enabled?
+    if @hfb0_devices.size == 0_u64 || !virtio.bochs_vbe_allowed?(@gpu2d.scanout.resource_id, @gpu2d.has_owned_scanout?, @bochs_vbe.enabled?)
       return fb_shm.BochsSyncPlan.empty
     end
     @bochs_vbe.prepare_sync_plan(@hfb0_devices[0])
   end
 
   pub def commit_bochs_sync_plan!(plan: fb_shm.BochsSyncPlan) -> UInt64
-    return 0_u64 if @hfb0_devices.size == 0_u64 || @gpu2d.scanout.resource_id != 0_u32
+    return 0_u64 if @hfb0_devices.size == 0_u64 || !virtio.bochs_vbe_allowed?(@gpu2d.scanout.resource_id, @gpu2d.has_owned_scanout?, @bochs_vbe.enabled?)
     seq = @bochs_vbe.commit_sync_plan!(plan, mut @hfb0_devices[0])
     if seq > 0_u64
       if plan.width != @framebuffer.width || plan.height != @framebuffer.height
@@ -2844,8 +2844,7 @@ impl VirtualMachine
     #    32bpp fast path is prepared/executed lock-free outside mtx_box[0] in main.dm (60 Hz);
     #    only non-32bpp legacy boot modes fall back to inline sync_to_hfb0!.
     if @hfb0_devices.size > 0_u64
-      gpu_owning_scanout = @gpu2d.scanout.resource_id != 0_u32
-      if !gpu_owning_scanout && @bochs_vbe.enabled? && @bochs_vbe.bpp != 32_u16
+      if virtio.bochs_vbe_allowed?(@gpu2d.scanout.resource_id, @gpu2d.has_owned_scanout?, @bochs_vbe.enabled?) && @bochs_vbe.bpp != 32_u16
         _ = @bochs_vbe.sync_to_hfb0!(mut @hfb0_devices[0])
       end
       cw = @hfb0_devices[0].current_width
@@ -3042,6 +3041,7 @@ impl VirtualMachine
     @ps2.reset_requested = false
     @fast_a20.reset_requested = false
     @acpi_pm.poweroff_requested = false
+    @gpu2d.reset_scanout_ownership!
     @state = VmRunState::Running
     true
   end
