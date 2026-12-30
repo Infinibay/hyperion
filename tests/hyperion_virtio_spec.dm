@@ -21,6 +21,7 @@ import src.kvm_abi as kvm_abi
 import src.memory as memory
 import src.virtio as virtio
 import src.fb_shm as fb_shm
+import src.hdi as hdi
 import hyperion_spec_helpers as h
 
 def make_low_span(mem: memory.GuestMemory) -> virtio.VirtioMemSpan
@@ -414,5 +415,153 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
     expect(virtio.bochs_vbe_allowed?(gpu.scanout.resource_id, gpu.has_owned_scanout?, true)).to_be_true
 
     mem.close!
+  end
+
+  it "executes VirtioBlk OUT/FLUSH/IN via lock-free deferred I/O with HDI superblock sync and in-flight serialization" do
+    disk_path = "/tmp/hyperion_virtio_defer_io_test.hdi"
+    _ = kvm_abi.unlink_path(disk_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(disk_path))
+    _ = match hdi.HdiImage.create(disk_path, 1048576_u64)
+      when Ok(img) then img.close!
+      when Err(_)  then expect(false).to_be_true
+    end
+
+    blk = match virtio.VirtioBlk.open(disk_path, false, "defer-test", false)
+      when Ok(b)  then b
+      when Err(_) then expect(false).to_be_true; return 0
+    end
+    mem = match memory.GuestMemory.allocate_ram(2_097_152_u64, false)
+      when Ok(m)  then m
+      when Err(_) then expect(false).to_be_true; return 0
+    end
+    span = make_low_span(mem)
+    desc = 0x10000_u64; avail = 0x11000_u64; used = 0x12000_u64
+    expect(blk.transport.configure_queue!(0_u16, 16_u16, desc, avail, used)).to_be_true
+
+    # 1. Deferred WRITE (sector 2, 512 bytes pattern 0xA5)
+    hdr = 0x20000_u64; wbuf = 0x21000_u64; st = 0x22000_u64
+    h.ok_unit!(mem.write_u32!(hdr, virtio.VIRTIO_BLK_T_OUT))
+    h.ok_unit!(mem.write_u32!(hdr + 4_u64, 0_u32))
+    h.ok_unit!(mem.write_u64!(hdr + 8_u64, 2_u64))
+    h.ok_unit!(mem.write_u32!(wbuf, 0xCAFE_BABE_u32))
+    h.ok_unit!(mem.write_u8!(st, 0xFF_u8))
+    h.vq_write_desc!(mut mem, desc, 0_u16, hdr, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, desc, 1_u16, wbuf, 512_u32, virtio.VIRTQ_DESC_F_NEXT, 2_u16)
+    h.vq_write_desc!(mut mem, desc, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, avail, 0_u16, 0_u16, 1_u16)
+
+    (done_w, pend_w) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+    expect(done_w).to_eq(0_u32)
+    expect(pend_w.active).to_be_true
+    expect(pend_w.req_type).to_eq(virtio.VIRTIO_BLK_T_OUT)
+    # Concurrent kick while async_io_in_flight MUST NOT double-pop
+    (done_dup, pend_dup) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+    expect(done_dup).to_eq(0_u32)
+    expect(pend_dup.active).to_be_false
+    expect(virtio.execute_pending_blk_io_unlocked(pend_w)).to_be_true
+    expect(blk.complete_pending_io!(span, pend_w, true)).to_be_true
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
+    expect(blk.writes_completed).to_eq(1_u64)
+
+    # 2. Deferred FLUSH with lock-free HDI 2-phase superblock commit
+    h.ok_unit!(mem.write_u32!(hdr, virtio.VIRTIO_BLK_T_FLUSH))
+    h.ok_unit!(mem.write_u64!(hdr + 8_u64, 0_u64))
+    h.ok_unit!(mem.write_u8!(st, 0xFF_u8))
+    h.vq_write_desc!(mut mem, desc, 0_u16, hdr, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, desc, 1_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, avail, 1_u16, 0_u16, 2_u16)
+
+    (done_f, pend_f) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+    expect(done_f).to_eq(0_u32)
+    expect(pend_f.active).to_be_true
+    expect(pend_f.req_type).to_eq(virtio.VIRTIO_BLK_T_FLUSH)
+    expect(virtio.execute_pending_blk_io_unlocked(pend_f)).to_be_true
+    if blk.hdi_needs_superblock_commit?
+      mfd1 = blk.hdi_stage_bitmaps_for_sync!
+      expect(mfd1 >= 0_i32).to_be_true
+      expect(hdi.linux_fdatasync(mfd1)).to_be_true
+      mfd2 = blk.hdi_stage_superblock_slot_for_sync!
+      expect(mfd2 >= 0_i32).to_be_true
+      expect(hdi.linux_fdatasync(mfd2)).to_be_true
+    end
+    expect(blk.complete_pending_io!(span, pend_f, true)).to_be_true
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
+    expect(blk.flushes_completed).to_eq(1_u64)
+
+    # 3. Deferred READ back from sector 2 -> bit-exact 0xCAFEBABE
+    rbuf = 0x23000_u64
+    h.ok_unit!(mem.write_u32!(hdr, virtio.VIRTIO_BLK_T_IN))
+    h.ok_unit!(mem.write_u64!(hdr + 8_u64, 2_u64))
+    h.ok_unit!(mem.write_u32!(rbuf, 0_u32))
+    h.ok_unit!(mem.write_u8!(st, 0xFF_u8))
+    h.vq_write_desc!(mut mem, desc, 0_u16, hdr, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut mem, desc, 1_u16, rbuf, 512_u32, virtio.VIRTQ_DESC_F_WRITE | virtio.VIRTQ_DESC_F_NEXT, 2_u16)
+    h.vq_write_desc!(mut mem, desc, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut mem, avail, 2_u16, 0_u16, 3_u16)
+
+    (done_r, pend_r) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+    expect(done_r).to_eq(0_u32)
+    expect(pend_r.active).to_be_true
+    expect(virtio.execute_pending_blk_io_unlocked(pend_r)).to_be_true
+    expect(blk.complete_pending_io!(span, pend_r, true)).to_be_true
+    expect(mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
+    expect(mem.read_u32(rbuf)).to_be_ok_eq(0xCAFE_BABE_u32)
+    expect(blk.reads_completed).to_eq(1_u64)
+
+    blk.close!
+    mem.close!
+    _ = kvm_abi.unlink_path(disk_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(disk_path))
+  end
+
+  it "maintains bit-exact double-buffered Hfb0Shm pixels across partial dirty-rect union frames" do
+    expect(fb_shm.hfb0_dirty_rect_valid?(4_u64, 4_u64, 16_u64, 16_u64, 64_u64, 64_u64)).to_be_true
+    expect(fb_shm.hfb0_dirty_rect_valid?(60_u64, 0_u64, 8_u64, 8_u64, 64_u64, 64_u64)).to_be_false
+    expect(fb_shm.hfb0_rect_union_min(10_u64, 4_u64)).to_eq(4_u64)
+    expect(fb_shm.hfb0_rect_union_max(10_u64, 24_u64)).to_eq(24_u64)
+
+    shm_path = "/dev/shm/hyperion_dirty_rect_test.hfb0"
+    _ = kvm_abi.unlink_path(shm_path)
+    mut hfb = match fb_shm.Hfb0Shm.create(shm_path, 128_u32, 128_u32)
+      when Ok(f)  then f
+      when Err(_) then expect(false).to_be_true; return 0
+    end
+
+    w = 64_u32; hh = 64_u32; stride = 256_u32
+    mut ref_px = Array[UInt8].filled(16384_u64, 0x11_u8)
+    # Frame 1 & 2: warm both double-buffer slots
+    expect(hfb.publish_frame_bytes!(ref_px, w, hh, stride, fb_shm.HFB0_FMT_BGRA, 0_u32, 0_u32, w, hh)).to_eq(1_u64)
+    expect(hfb.publish_frame_bytes!(ref_px, w, hh, stride, fb_shm.HFB0_FMT_BGRA, 0_u32, 0_u32, 8_u32, 8_u32)).to_eq(2_u64)
+
+    # Frame 3: update disjoint rect A (8..24, 8..24) = 0x22
+    for y in 8_u64...24_u64
+      for x in 8_u64...24_u64
+        o = (y * 64_u64 + x) * 4_u64
+        ref_px[o] = 0x22_u8; ref_px[o + 1_u64] = 0x33_u8; ref_px[o + 2_u64] = 0x44_u8; ref_px[o + 3_u64] = 0xFF_u8
+      end
+    end
+    expect(hfb.publish_frame_bytes!(ref_px, w, hh, stride, fb_shm.HFB0_FMT_BGRA, 8_u32, 8_u32, 16_u32, 16_u32)).to_eq(3_u64)
+
+    # Frame 4: update disjoint rect B (40..56, 36..52) = 0x77 (buf1 MUST carry BOTH rect A from Frame 3 AND rect B!)
+    for y in 36_u64...52_u64
+      for x in 40_u64...56_u64
+        o = (y * 64_u64 + x) * 4_u64
+        ref_px[o] = 0x77_u8; ref_px[o + 1_u64] = 0x88_u8; ref_px[o + 2_u64] = 0x99_u8; ref_px[o + 3_u64] = 0xFF_u8
+      end
+    end
+    expect(hfb.publish_frame_bytes!(ref_px, w, hh, stride, fb_shm.HFB0_FMT_BGRA, 40_u32, 36_u32, 16_u32, 16_u32)).to_eq(4_u64)
+
+    # Verify EVERY byte of active HFB0 buffer matches ref_px bit-for-bit!
+    act_p = hfb.active_buf_ptr
+    mut mismatches = 0_u64
+    for bi in 0_u64...16384_u64
+      if kvm_abi.mem_read_u8(act_p, bi) != ref_px[bi]
+        mismatches += 1_u64
+      end
+    end
+    expect(mismatches).to_eq(0_u64)
+
+    hfb.close!
+    _ = kvm_abi.unlink_path(shm_path)
   end
 end

@@ -19,6 +19,7 @@ import std.io.path as path
 import std.sync.atomic as atomic
 import kvm_abi
 import fb_shm
+import hdi
 import qcow2
 import net_pipeline
 
@@ -1055,6 +1056,75 @@ end
 # 4. VirtioBlk (device_id = 2) — Unified Raw & QCOW2 v2/v3 Disk / ISO-CDROM
 # ============================================================================
 
+pub struct PendingBlkSeg
+  disk_off: UInt64
+  host_ptr: RawPtr
+  len: UInt64
+end
+
+pub struct PendingBlkIo
+  active: Bool
+  slot_idx: UInt64
+  blk_idx: UInt64
+  req_type: UInt32
+  head_idx: UInt16
+  status_addr: UInt64
+  used_len: UInt32
+  data_fd: Int32
+  use_fdatasync: Bool
+  segs: Array[PendingBlkSeg]
+end
+
+impl PendingBlkIo
+  pub def empty -> PendingBlkIo
+    PendingBlkIo.new(
+      active: false,
+      slot_idx: 0_u64,
+      blk_idx: 0_u64,
+      req_type: 0_u32,
+      head_idx: 0_u16,
+      status_addr: 0_u64,
+      used_len: 1_u32,
+      data_fd: -1_i32,
+      use_fdatasync: true,
+      segs: Array[PendingBlkSeg].new
+    )
+  end
+end
+
+# Executes a deferred VirtIO-Blk read/write/flush syscall completely OUTSIDE the global VM mutex.
+pub def execute_pending_blk_io_unlocked(io: PendingBlkIo) -> Bool
+  return true if !io.active
+  return false if io.data_fd < 0_i32
+  if io.req_type == VIRTIO_BLK_T_IN
+    i = 0_u64
+    while i < io.segs.size
+      seg = io.segs[i]
+      if seg.len > 0_u64
+        return false unless hdi.pread_exact(io.data_fd, seg.host_ptr, seg.len, seg.disk_off)
+      end
+      i += 1_u64
+    end
+    return true
+  elsif io.req_type == VIRTIO_BLK_T_OUT
+    i = 0_u64
+    while i < io.segs.size
+      seg = io.segs[i]
+      if seg.len > 0_u64
+        return false unless hdi.pwrite_exact(io.data_fd, seg.host_ptr, seg.len, seg.disk_off)
+      end
+      i += 1_u64
+    end
+    return true
+  elsif io.req_type == VIRTIO_BLK_T_FLUSH
+    if io.use_fdatasync
+      return hdi.linux_fdatasync(io.data_fd)
+    end
+    return kvm_abi.fsync_fd(io.data_fd) >= 0_i32
+  end
+  false
+end
+
 pub struct VirtioBlk
   transport: VirtioTransport
   image: qcow2.BlockImage
@@ -1069,6 +1139,7 @@ pub struct VirtioBlk
   writes_completed: UInt64
   flushes_completed: UInt64
   discards_completed: UInt64
+  async_io_in_flight: Bool
 end
 
 impl Drop for VirtioBlk
@@ -1107,7 +1178,8 @@ impl VirtioBlk
       reads_completed: 0_u64,
       writes_completed: 0_u64,
       flushes_completed: 0_u64,
-      discards_completed: 0_u64
+      discards_completed: 0_u64,
+      async_io_in_flight: false
     ))
   end
 
@@ -1125,6 +1197,7 @@ impl VirtioBlk
     @image.close!
     @capacity_bytes = 0_u64
     @ejected = true
+    @async_io_in_flight = false
     @file_path = "".to_string
     @transport.raise_config_irq!
     Ok(Unit)
@@ -1139,12 +1212,26 @@ impl VirtioBlk
     @capacity_bytes = cap_bytes
     @file_path = path.to_string
     @ejected = false
+    @async_io_in_flight = false
     @transport.raise_config_irq!
     Ok(Unit)
   end
 
   pub def close!
+    @async_io_in_flight = false
     @image.close!
+  end
+
+  pub def hdi_needs_superblock_commit? -> Bool
+    @image.hdi_needs_superblock_commit?
+  end
+
+  pub def hdi_stage_bitmaps_for_sync! -> Int32
+    @image.hdi_stage_bitmaps_for_sync!
+  end
+
+  pub def hdi_stage_superblock_slot_for_sync! -> Int32
+    @image.hdi_stage_superblock_slot_for_sync!
   end
 
   # Builds the 60-byte VirtIO 1.2 block device configuration space.
@@ -1181,10 +1268,19 @@ impl VirtioBlk
     buf_read_sized(cfg, offset, size)
   end
 
-  # Processes all pending requests on requestq (queue 0). Returns number of requests completed.
-  pub def process_queue!(mem: VirtioMemSpan) -> UInt32
-    return 0_u32 if (!@image.open? && !@ejected) || @transport.queues.size == 0_u64
+  # Processes pending requests on requestq (queue 0). When `allow_defer` is true, direct
+  # pread/pwrite/flush syscalls are returned in `PendingBlkIo` so the caller executes them
+  # outside the global VM mutex while preserving strict per-disk VirtIO-Blk ordering.
+  pub def process_queue_defer_io!(
+    mem: VirtioMemSpan,
+    slot_idx: UInt64,
+    blk_idx: UInt64,
+    allow_defer: Bool
+  ) -> (UInt32, PendingBlkIo)
+    return (0_u32, PendingBlkIo.empty) if (!@image.open? && !@ejected) || @transport.queues.size == 0_u64
+    return (0_u32, PendingBlkIo.empty) if allow_defer && @async_io_in_flight
     completed = 0_u32
+    mut deferred = PendingBlkIo.empty
 
     while true
       chain = @transport.queues[0].pop_avail!(mem) or break
@@ -1217,8 +1313,10 @@ impl VirtioBlk
           if disk_off_opt.none?
             status = VIRTIO_BLK_S_IOERR
           else
+            direct_fd = if allow_defer then @image.direct_io_fd else -1_i32 end
             disk_off = disk_off_opt
             data_written = 0_u32
+            mut segs = Array[PendingBlkSeg].new
             i = 1_u64
             while i < last_data_idx
               d = chain.descs[i]
@@ -1237,9 +1335,13 @@ impl VirtioBlk
                   status = VIRTIO_BLK_S_IOERR
                   break
                 end
-                if !@image.pread_into_ptr!(disk_off, hp_opt, n)
-                  status = VIRTIO_BLK_S_IOERR
-                  break
+                if direct_fd >= 0_i32
+                  segs.push!(PendingBlkSeg.new(disk_off: disk_off, host_ptr: hp_opt, len: n))
+                else
+                  if !@image.pread_into_ptr!(disk_off, hp_opt, n)
+                    status = VIRTIO_BLK_S_IOERR
+                    break
+                  end
                 end
                 disk_off += n
                 data_written += d.len
@@ -1248,6 +1350,16 @@ impl VirtioBlk
             end
             if status == VIRTIO_BLK_S_OK
               used_len = data_written + 1_u32
+              if direct_fd >= 0_i32
+                @async_io_in_flight = true
+                deferred = PendingBlkIo.new(
+                  active: true, slot_idx: slot_idx, blk_idx: blk_idx,
+                  req_type: VIRTIO_BLK_T_IN, head_idx: chain.head_idx,
+                  status_addr: status_desc.addr, used_len: used_len,
+                  data_fd: direct_fd, use_fdatasync: @image.is_hdi?, segs: take segs
+                )
+                break
+              end
               @reads_completed += 1_u64
             end
           end
@@ -1259,7 +1371,9 @@ impl VirtioBlk
             if disk_off_opt.none?
               status = VIRTIO_BLK_S_IOERR
             else
+              direct_fd = if allow_defer then @image.direct_io_fd else -1_i32 end
               disk_off = disk_off_opt
+              mut segs = Array[PendingBlkSeg].new
               i = 1_u64
               while i < last_data_idx
                 d = chain.descs[i]
@@ -1278,21 +1392,45 @@ impl VirtioBlk
                     status = VIRTIO_BLK_S_IOERR
                     break
                   end
-                  if !@image.pwrite_from_ptr!(disk_off, hp_opt, n)
-                    status = VIRTIO_BLK_S_IOERR
-                    break
+                  if direct_fd >= 0_i32
+                    segs.push!(PendingBlkSeg.new(disk_off: disk_off, host_ptr: hp_opt, len: n))
+                  else
+                    if !@image.pwrite_from_ptr!(disk_off, hp_opt, n)
+                      status = VIRTIO_BLK_S_IOERR
+                      break
+                    end
                   end
                   disk_off += n
                 end
                 i += 1_u64
               end
               if status == VIRTIO_BLK_S_OK
+                if direct_fd >= 0_i32
+                  @async_io_in_flight = true
+                  deferred = PendingBlkIo.new(
+                    active: true, slot_idx: slot_idx, blk_idx: blk_idx,
+                    req_type: VIRTIO_BLK_T_OUT, head_idx: chain.head_idx,
+                    status_addr: status_desc.addr, used_len: 1_u32,
+                    data_fd: direct_fd, use_fdatasync: @image.is_hdi?, segs: take segs
+                  )
+                  break
+                end
                 @writes_completed += 1_u64
               end
             end
           end
         elsif req_type == VIRTIO_BLK_T_FLUSH
-          if !@image.flush!
+          flush_fd = if allow_defer && !@read_only then @image.flush_data_fd else -1_i32 end
+          if flush_fd >= 0_i32
+            @async_io_in_flight = true
+            deferred = PendingBlkIo.new(
+              active: true, slot_idx: slot_idx, blk_idx: blk_idx,
+              req_type: VIRTIO_BLK_T_FLUSH, head_idx: chain.head_idx,
+              status_addr: status_desc.addr, used_len: 1_u32,
+              data_fd: flush_fd, use_fdatasync: @image.is_hdi?, segs: Array[PendingBlkSeg].new
+            )
+            break
+          elsif !@image.flush!
             status = VIRTIO_BLK_S_IOERR
           else
             @flushes_completed += 1_u64
@@ -1379,7 +1517,39 @@ impl VirtioBlk
     if completed > 0_u32
       @transport.raise_queue_irq!
     end
-    completed
+    (completed, take deferred)
+  end
+
+  # Synchronous queue processing wrapper (preserves existing API for unit & KVM tests).
+  pub def process_queue!(mem: VirtioMemSpan) -> UInt32
+    (done, _) = process_queue_defer_io!(mem, 0_u64, 0_u64, false)
+    done
+  end
+
+  # Completes a deferred VirtIO-Blk request after its host syscall finishes outside mtx_box[0].
+  pub def complete_pending_io!(mem: VirtioMemSpan, io: PendingBlkIo, io_ok: Bool) -> Bool
+    @async_io_in_flight = false
+    return false if !io.active || @transport.queues.size == 0_u64
+    status = if io_ok then VIRTIO_BLK_S_OK else VIRTIO_BLK_S_IOERR end
+    if io_ok
+      if io.req_type == VIRTIO_BLK_T_IN
+        @reads_completed += 1_u64
+      elsif io.req_type == VIRTIO_BLK_T_OUT
+        si = 0_u64
+        while si < io.segs.size
+          @image.hdi_mark_dirty_range!(io.segs[si].disk_off, io.segs[si].len)
+          si += 1_u64
+        end
+        @writes_completed += 1_u64
+      elsif io.req_type == VIRTIO_BLK_T_FLUSH
+        @flushes_completed += 1_u64
+      end
+    end
+    used = if io_ok then io.used_len else 1_u32 end
+    _ = mem.write_u8(io.status_addr, status)
+    _ = @transport.queues[0].push_used!(mem, io.head_idx, used)
+    @transport.raise_queue_irq!
+    true
   end
 
   # Unified VirtIO 1.2 BAR MMIO read/write dispatcher
@@ -1395,15 +1565,32 @@ impl VirtioBlk
     end
   end
 
-  pub def mmio_write!(offset: UInt64, size: UInt32, val: UInt64, mem: VirtioMemSpan) -> Bool
+  pub def mmio_write_defer_io!(
+    offset: UInt64,
+    size: UInt32,
+    val: UInt64,
+    mem: VirtioMemSpan,
+    slot_idx: UInt64,
+    blk_idx: UInt64,
+    allow_defer: Bool
+  ) -> (Bool, PendingBlkIo)
     if offset < VIRTIO_MMIO_NOTIFY_OFF
+      if offset == 0x14_u64 && (val & 0xFF_u64) == 0_u64
+        @async_io_in_flight = false
+      end
       @transport.common_write!(offset, size, val)
-      false
+      (false, PendingBlkIo.empty)
     elsif offset >= VIRTIO_MMIO_NOTIFY_OFF && offset < VIRTIO_MMIO_ISR_OFF
-      process_queue!(mem) > 0_u32
+      (done, pending) = process_queue_defer_io!(mem, slot_idx, blk_idx, allow_defer)
+      (done > 0_u32, take pending)
     else
-      false
+      (false, PendingBlkIo.empty)
     end
+  end
+
+  pub def mmio_write!(offset: UInt64, size: UInt32, val: UInt64, mem: VirtioMemSpan) -> Bool
+    (irq, _) = mmio_write_defer_io!(offset, size, val, mem, 0_u64, 0_u64, false)
+    irq
   end
 end
 
@@ -3255,6 +3442,12 @@ pub struct VirtioGpu2d
   last_flush_y: UInt32
   last_flush_w: UInt32
   last_flush_h: UInt32
+  accum_dirty_valid: Bool
+  accum_dirty_x: UInt32
+  accum_dirty_y: UInt32
+  accum_dirty_w: UInt32
+  accum_dirty_h: UInt32
+  scanout_changed: Bool
   flush_count: UInt64
   has_owned_scanout: Bool
 end
@@ -3407,9 +3600,35 @@ impl VirtioGpu2d
       last_flush_y: 0_u32,
       last_flush_w: 0_u32,
       last_flush_h: 0_u32,
+      accum_dirty_valid: false,
+      accum_dirty_x: 0_u32,
+      accum_dirty_y: 0_u32,
+      accum_dirty_w: 0_u32,
+      accum_dirty_h: 0_u32,
+      scanout_changed: true,
       flush_count: 0_u64,
       has_owned_scanout: false
     )
+  end
+
+  def union_accum_dirty!(rx: UInt32, ry: UInt32, rw: UInt32, rh: UInt32)
+    return if rw == 0_u32 || rh == 0_u32
+    if !@accum_dirty_valid
+      @accum_dirty_x = rx
+      @accum_dirty_y = ry
+      @accum_dirty_w = rw
+      @accum_dirty_h = rh
+      @accum_dirty_valid = true
+    else
+      x0 = fb_shm.hfb0_rect_union_min(@accum_dirty_x.to_u64, rx.to_u64)
+      y0 = fb_shm.hfb0_rect_union_min(@accum_dirty_y.to_u64, ry.to_u64)
+      x1 = fb_shm.hfb0_rect_union_max(@accum_dirty_x.to_u64 + @accum_dirty_w.to_u64, rx.to_u64 + rw.to_u64)
+      y1 = fb_shm.hfb0_rect_union_max(@accum_dirty_y.to_u64 + @accum_dirty_h.to_u64, ry.to_u64 + rh.to_u64)
+      @accum_dirty_x = x0.to_u32
+      @accum_dirty_y = y0.to_u32
+      @accum_dirty_w = (x1 - x0).to_u32
+      @accum_dirty_h = (y1 - y0).to_u32
+    end
   end
 
   pub def has_owned_scanout? -> Bool = @has_owned_scanout
@@ -3529,16 +3748,45 @@ impl VirtioGpu2d
     src_stride = rw * 4_u32
     src_off = (sy.to_u64 * rw.to_u64 + sx.to_u64) * 4_u64
     src_ptr = kvm_abi.ptr_offset(@resources[ri].pixels.as_ptr, src_off)
+    mut pub_dx: UInt32 = 0_u32
+    mut pub_dy: UInt32 = 0_u32
+    mut pub_dw: UInt32 = 0_u32
+    mut pub_dh: UInt32 = 0_u32
+    if @scanout_changed
+      hfb.invalidate_dirty_history!
+      @scanout_changed = false
+    elsif @accum_dirty_valid
+      # Clamp accumulated resource dirty rect to the active scanout viewport `[sx..sx+sw, sy..sy+sh)`
+      ax0 = @accum_dirty_x.to_u64
+      ay0 = @accum_dirty_y.to_u64
+      ax1 = ax0 + @accum_dirty_w.to_u64
+      ay1 = ay0 + @accum_dirty_h.to_u64
+      sx0 = sx.to_u64
+      sy0 = sy.to_u64
+      sx1 = sx0 + sw.to_u64
+      sy1 = sy0 + sh.to_u64
+      cx0 = fb_shm.hfb0_rect_union_max(ax0, sx0)
+      cy0 = fb_shm.hfb0_rect_union_max(ay0, sy0)
+      cx1 = fb_shm.hfb0_rect_union_min(ax1, sx1)
+      cy1 = fb_shm.hfb0_rect_union_min(ay1, sy1)
+      if cx1 > cx0 && cy1 > cy0
+        pub_dx = (cx0 - sx0).to_u32
+        pub_dy = (cy0 - sy0).to_u32
+        pub_dw = (cx1 - cx0).to_u32
+        pub_dh = (cy1 - cy0).to_u32
+      end
+    end
+    @accum_dirty_valid = false
     hfb.publish_frame!(
       src_ptr,
       sw,
       sh,
       src_stride,
       hfb_fmt,
-      @last_flush_x,
-      @last_flush_y,
-      @last_flush_w,
-      @last_flush_h
+      pub_dx,
+      pub_dy,
+      pub_dw,
+      pub_dh
     )
   end
 
@@ -3754,6 +4002,10 @@ impl VirtioGpu2d
             elsif find_resource_index(rid) < 0
               resp = make_gpu_ctrl_hdr(VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
             else
+              if !@scanout.enabled || @scanout.resource_id != rid || @scanout.x != rx || @scanout.y != ry || @scanout.width != rw || @scanout.height != rh
+                @scanout_changed = true
+                @accum_dirty_valid = false
+              end
               @scanout.enabled = true
               @scanout.resource_id = rid
               @scanout.x = rx
@@ -3786,6 +4038,9 @@ impl VirtioGpu2d
               else
                 ok = copy_rect_from_sg_backing!(mem, mut @resources[ri], rx, ry, rw, rh, src_offset)
                 if ok
+                  if @scanout.enabled && rid == @scanout.resource_id
+                    union_accum_dirty!(rx, ry, rw, rh)
+                  end
                   resp = make_gpu_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id)
                 else
                   resp = make_gpu_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id)
@@ -3811,6 +4066,7 @@ impl VirtioGpu2d
                 @last_flush_y = fy
                 @last_flush_w = fw
                 @last_flush_h = fh
+                union_accum_dirty!(fx, fy, fw, fh)
                 @flush_dirty = true
               elsif rid == @cursor_resource_id && @cursor_visible
                 @cursor_dirty = true
@@ -3923,6 +4179,8 @@ impl VirtioGpu2d
         @cursor_visible = false
         @cursor_dirty = false
         @flush_dirty = false
+        @accum_dirty_valid = false
+        @scanout_changed = true
         @events_read = 0_u32
         @events_clear = 0_u32
       end

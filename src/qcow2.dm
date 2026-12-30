@@ -919,6 +919,51 @@ impl BlockImage
     kvm_abi.fsync_fd(@layers[0].fd) >= 0_i32
   end
 
+  pub def is_hdi? -> Bool = @hdi_mode
+
+  # Returns raw FD for direct lock-free pread/pwrite outside global VM mutex (Tier-1 HDI & Raw images).
+  pub def direct_io_fd -> Int32
+    return -1_i32 unless open?
+    if @hdi_mode
+      return @hdi_img.tier1_direct_fd
+    end
+    if !@qcow2_mode && @layers.size > 0_u64
+      return @layers[0].fd
+    end
+    -1_i32
+  end
+
+  # Returns raw data FD for lock-free fdatasync/fsync outside global VM mutex (all writable formats).
+  pub def flush_data_fd -> Int32
+    return -1_i32 unless open?
+    return -1_i32 if @read_only
+    if @hdi_mode
+      return @hdi_img.data_fd_raw
+    end
+    if @layers.size > 0_u64
+      return @layers[0].fd
+    end
+    -1_i32
+  end
+
+  pub def hdi_mark_dirty_range!(offset: UInt64, len: UInt64)
+    if @hdi_mode
+      @hdi_img.mark_dirty_range!(offset, len)
+    end
+  end
+
+  pub def hdi_needs_superblock_commit? -> Bool
+    @hdi_mode && @hdi_img.needs_superblock_commit?
+  end
+
+  pub def hdi_stage_bitmaps_for_sync! -> Int32
+    if @hdi_mode then @hdi_img.stage_bitmaps_for_sync! else -1_i32 end
+  end
+
+  pub def hdi_stage_superblock_slot_for_sync! -> Int32
+    if @hdi_mode then @hdi_img.stage_superblock_slot_for_sync! else -1_i32 end
+  end
+
   # Real TRIM / UNMAP discard support (HDI & RAW use Linux `FALLOC_FL_PUNCH_HOLE`)
   pub def discard!(offset: UInt64, len: UInt64) -> Bool
     return false unless open?

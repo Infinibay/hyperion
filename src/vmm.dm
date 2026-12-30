@@ -693,6 +693,9 @@ pub struct VirtualMachine
   virtio_slots: Array[VirtioPciSlot]
   pci_gsi_level: Array[Bool]
   last_hfb0_seq: UInt64
+  io_wake_fd: Int32
+  defer_blk_io: Bool
+  pending_blk_io: virtio.PendingBlkIo
   uefi_booted: Bool
   vcpus_drained: Bool
   last_error: String
@@ -1395,6 +1398,9 @@ impl VirtualMachine
       virtio_slots: take virtio_slots,
       pci_gsi_level: take gsi_levels,
       last_hfb0_seq: 0_u64,
+      io_wake_fd: -1_i32,
+      defer_blk_io: false,
+      pending_blk_io: virtio.PendingBlkIo.empty,
       uefi_booted: false,
       vcpus_drained: true,
       last_error: "".to_string,
@@ -2406,7 +2412,15 @@ impl VirtualMachine
         span = virtio_mem_span
         irq_needed = false
         if kind == VSLOT_BLK && didx < @blk_devices.size
-          irq_needed = @blk_devices[didx].mmio_write!(off, len, val, span)
+          if @defer_blk_io && !@pending_blk_io.active
+            (blk_irq, pending_io) = @blk_devices[didx].mmio_write_defer_io!(off, len, val, span, sidx, didx, true)
+            irq_needed = blk_irq
+            if pending_io.active
+              @pending_blk_io = take pending_io
+            end
+          else
+            irq_needed = @blk_devices[didx].mmio_write!(off, len, val, span)
+          end
           poll_audio_fast!
         elsif kind == VSLOT_NET && @net_devices.size > 0_u64
           irq_needed = @net_devices[0].mmio_write!(off, len, val, span)
@@ -2435,7 +2449,11 @@ impl VirtualMachine
           @debug.record_mmio_write!("virtio-vga", off, val)
           @debug.record!("virtio-vga", "w", off, val, len.to_u64)
           if @hfb0_devices.size > 0_u64
+            prev_seq = @hfb0_devices[0].current_frame_seq
             irq_needed = @gpu2d.mmio_write_with_hfb0!(off, len, val, span, mut @hfb0_devices[0])
+            if @hfb0_devices[0].current_frame_seq > prev_seq
+              signal_io_wake!
+            end
           else
             irq_needed = @gpu2d.mmio_write!(off, len, val, span)
           end
@@ -2802,6 +2820,62 @@ impl VirtualMachine
       vi += 1_u64
     end
     false
+  end
+
+  pub def set_io_wake_fd!(fd: Int32)
+    @io_wake_fd = fd
+  end
+
+  pub def signal_io_wake!
+    if @io_wake_fd >= 0_i32
+      _ = kvm_abi.eventfd_signal(@io_wake_fd)
+    end
+  end
+
+  pub def set_defer_blk_io!(enabled: Bool)
+    @defer_blk_io = enabled
+  end
+
+  pub def take_pending_blk_io! -> virtio.PendingBlkIo
+    if !@pending_blk_io.active
+      return virtio.PendingBlkIo.empty
+    end
+    out = take @pending_blk_io
+    @pending_blk_io = virtio.PendingBlkIo.empty
+    out
+  end
+
+  pub def hdi_blk_needs_superblock_commit?(blk_idx: UInt64) -> Bool
+    return false if blk_idx >= @blk_devices.size
+    @blk_devices[blk_idx].hdi_needs_superblock_commit?
+  end
+
+  pub def hdi_blk_stage_bitmaps!(blk_idx: UInt64) -> Int32
+    return -1_i32 if blk_idx >= @blk_devices.size
+    @blk_devices[blk_idx].hdi_stage_bitmaps_for_sync!
+  end
+
+  pub def hdi_blk_stage_superblock_slot!(blk_idx: UInt64) -> Int32
+    return -1_i32 if blk_idx >= @blk_devices.size
+    @blk_devices[blk_idx].hdi_stage_superblock_slot_for_sync!
+  end
+
+  # Completes a deferred VirtIO-Blk I/O (injecting its MSI-X/INTx IRQ) and pops the next queued
+  # VirtIO-Blk descriptor if any, returning the next `PendingBlkIo` for lock-free execution.
+  pub def finish_pending_blk_io!(io: virtio.PendingBlkIo, io_ok: Bool) -> virtio.PendingBlkIo
+    return virtio.PendingBlkIo.empty if !io.active || io.blk_idx >= @blk_devices.size
+    span = virtio_mem_span
+    mut irq_needed = @blk_devices[io.blk_idx].complete_pending_io!(span, io, io_ok)
+    (more_done, next_io) = @blk_devices[io.blk_idx].process_queue_defer_io!(span, io.slot_idx, io.blk_idx, @defer_blk_io)
+    if more_done > 0_u32
+      irq_needed = true
+    end
+    if irq_needed && io.slot_idx < @virtio_slots.size
+      vec = queue_msix_vector_for_slot(io.slot_idx, 0_u16)
+      deliver_msix_or_intx!(io.slot_idx, vec)
+    end
+    poll_audio_fast!
+    take next_io
   end
 
   # Polls host-side background I/O (HDA audio DMA, Bochs-VBE -> HFB0, TAP RX, channels, vsock, HPET).

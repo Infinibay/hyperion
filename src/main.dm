@@ -26,6 +26,7 @@ import acpi
 import devices
 import tpm
 import virtio
+import hdi
 import fb_shm
 import hda
 import debug_trace
@@ -861,11 +862,44 @@ def vcpu_worker_loop!(
       next
     elsif cont <= 0_i32 || st == VmRunState::PowerOff || st == VmRunState::Stopped || st == VmRunState::Faulted || st == VmRunState::ResetRequested
       stop_box[0].store!(1)
+      vm_box[0].signal_io_wake!
       wake_all_vcpus!(vm_box, pthread_ids)
       mtx_box[0].unlock!
       break
     end
+    mut pending_io = vm_box[0].take_pending_blk_io!
     mtx_box[0].unlock!
+
+    # Execute VirtIO-Blk pread/pwrite/fdatasync completely OUTSIDE mtx_box[0] so all other vCPUs,
+    # VirtIO-GPU, HDA audio, and run_io_reactor! run with zero lock stalls (kills 100-600ms hitches!).
+    while pending_io.active
+      mut io_ok = virtio.execute_pending_blk_io_unlocked(pending_io)
+      if io_ok && pending_io.req_type == virtio.VIRTIO_BLK_T_FLUSH
+        mtx_box[0].lock!
+        needs_sb = vm_box[0].hdi_blk_needs_superblock_commit?(pending_io.blk_idx)
+        mfd1 = if needs_sb then vm_box[0].hdi_blk_stage_bitmaps!(pending_io.blk_idx) else -1_i32 end
+        mtx_box[0].unlock!
+        if needs_sb
+          if mfd1 < 0_i32 || !hdi.linux_fdatasync(mfd1)
+            io_ok = false
+          else
+            mtx_box[0].lock!
+            mfd2 = vm_box[0].hdi_blk_stage_superblock_slot!(pending_io.blk_idx)
+            mtx_box[0].unlock!
+            if mfd2 < 0_i32 || !hdi.linux_fdatasync(mfd2)
+              io_ok = false
+            end
+          end
+        end
+      end
+      mtx_box[0].lock!
+      pending_io = vm_box[0].finish_pending_blk_io!(pending_io, io_ok)
+      if stop_box[0].load != 0 && pending_io.active
+        # Drain cleanly without starting new unlocked syscalls during shutdown
+        pending_io = virtio.PendingBlkIo.empty
+      end
+      mtx_box[0].unlock!
+    end
   end
 
   # Clear pthread_id under mtx_box[0] BEFORE thread exit so wake_all_vcpus! never invokes
@@ -889,10 +923,15 @@ def run_io_reactor!(
   pause_box: Array[atomic.AtomicI64],
   reset_box: Array[atomic.AtomicI64],
   in_kvm_box: Array[atomic.AtomicI64],
-  pthread_ids: Array[atomic.AtomicI64]
+  pthread_ids: Array[atomic.AtomicI64],
+  io_wake_efd: Int32
 ) -> Int32
   ticks = 0_u64
   last_vbe_sync_ns = 0_i64
+  io_pset = reactor.PollSet.new
+  if io_wake_efd >= 0_i32
+    io_pset.register!(io_wake_efd, reactor.POLL_IN)
+  end
   while stop_box[0].load == 0
     # 1. Check SIGTERM / SIGINT flags
     if sys.check_flag?(sys.SIGTERM) || sys.check_flag?(sys.SIGINT)
@@ -977,10 +1016,18 @@ def run_io_reactor!(
     end
 
     ticks += 1_u64
-    if audio_busy
-      Clock.sleep_ms(1)
+    wait_ms = if audio_busy then 1_i32 else 4_i32 end
+    if io_wake_efd >= 0_i32
+      match io_pset.poll!(wait_ms)
+        when Ok(evs)
+          if evs.size > 0_u64
+            _ = kvm_abi.eventfd_read(io_wake_efd)
+          end
+        when Err(_)
+          Clock.sleep_ms(1)
+      end
     else
-      Clock.sleep_ms(4)
+      Clock.sleep_ms(wait_ms.to_i64)
     end
   end
 
@@ -1054,7 +1101,8 @@ def run_vcpu_tree!(
   pause_box: Array[atomic.AtomicI64],
   reset_box: Array[atomic.AtomicI64],
   in_kvm_box: Array[atomic.AtomicI64],
-  pthread_ids: Array[atomic.AtomicI64]
+  pthread_ids: Array[atomic.AtomicI64],
+  io_wake_efd: Int32
 ) -> Int32
   if idx >= total
     rx_cfd = vm_box[0].vsock_rx_call_fd
@@ -1064,7 +1112,7 @@ def run_vcpu_tree!(
       rc_v = 0_i32
       task_scope do |sv|
         tv = sv.spawn { vsock_irq_worker_loop!(vm_box, mtx_box, stop_box, rx_cfd, tx_cfd, stop_efd) }
-        rc_v = run_io_reactor!(vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids)
+        rc_v = run_io_reactor!(vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids, io_wake_efd)
         if stop_efd >= 0_i32
           _ = kvm_abi.eventfd_signal(stop_efd)
         end
@@ -1075,13 +1123,13 @@ def run_vcpu_tree!(
       end
       return rc_v
     end
-    return run_io_reactor!(vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids)
+    return run_io_reactor!(vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids, io_wake_efd)
   end
   vfd = vm_box[0].vcpus[idx].raw_fd
   rc = 0_i32
   task_scope do |s|
     t = s.spawn { vcpu_worker_loop!(vm_box, idx, vfd, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids) }
-    rc = run_vcpu_tree!(idx + 1_u64, total, vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids)
+    rc = run_vcpu_tree!(idx + 1_u64, total, vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids, io_wake_efd)
     _ = t.join
   end
   rc
@@ -1131,9 +1179,17 @@ def run_vm_session!(
     pi += 1_u64
   end
 
+  io_wake_efd = kvm_abi.eventfd_create(0_u32, true)
+  vm_box[0].set_io_wake_fd!(io_wake_efd)
+  vm_box[0].set_defer_blk_io!(true)
   vm_box[0].vcpus_drained = false
-  _ = run_vcpu_tree!(0_u64, total_vcpus, vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids)
+  _ = run_vcpu_tree!(0_u64, total_vcpus, vm_box, ctl_box, mtx_box, stop_box, pause_box, reset_box, in_kvm_box, pthread_ids, io_wake_efd)
   vm_box[0].vcpus_drained = true
+  vm_box[0].set_defer_blk_io!(false)
+  vm_box[0].set_io_wake_fd!(-1_i32)
+  if io_wake_efd >= 0_i32
+    _ = kvm_abi.close_fd(io_wake_efd)
+  end
 
   final_state = vm_box[0].state
   was_uefi = vm_box[0].uefi_booted

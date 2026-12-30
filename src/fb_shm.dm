@@ -205,6 +205,34 @@ pub verified total def hfb0_cursor_fits?(w: UInt64, h: UInt64, cap_bytes: UInt64
   w >= 1_u64 && h >= 1_u64 && (w * h * 4_u64) <= cap_bytes
 end
 
+pub verified total def hfb0_dirty_rect_valid?(
+  dx: UInt64,
+  dy: UInt64,
+  dw: UInt64,
+  dh: UInt64,
+  width: UInt64,
+  height: UInt64
+) -> res: Bool
+  requires width <= 7680 && height <= 4320
+  ensures  res == (dw >= 1 && dh >= 1 && dx < width && dy < height && dw <= width - dx && dh <= height - dy)
+
+  dw >= 1_u64 && dh >= 1_u64 && dx < width && dy < height && dw <= width - dx && dh <= height - dy
+end
+
+pub verified total def hfb0_rect_union_min(a: UInt64, b: UInt64) -> res: UInt64
+  ensures res <= a && res <= b
+  ensures (res == a || res == b)
+
+  if a <= b then a else b end
+end
+
+pub verified total def hfb0_rect_union_max(a: UInt64, b: UInt64) -> res: UInt64
+  ensures res >= a && res >= b
+  ensures (res == a || res == b)
+
+  if a >= b then a else b end
+end
+
 pub verified total def bochs_vbe_bytes_per_pixel(bpp: UInt64) -> res: UInt64
   requires bpp <= 64
   ensures  res <= 4
@@ -438,6 +466,11 @@ pub struct Hfb0Shm
   height: UInt32
   stride: UInt32
   pixel_format: UInt32
+  full_sync_remaining: UInt32
+  prev_dirty_x: UInt32
+  prev_dirty_y: UInt32
+  prev_dirty_w: UInt32
+  prev_dirty_h: UInt32
 end
 
 impl Drop for Hfb0Shm
@@ -530,7 +563,12 @@ impl Hfb0Shm
       width: 0_u32,
       height: 0_u32,
       stride: 0_u32,
-      pixel_format: HFB0_FMT_BGRA
+      pixel_format: HFB0_FMT_BGRA,
+      full_sync_remaining: 2_u32,
+      prev_dirty_x: 0_u32,
+      prev_dirty_y: 0_u32,
+      prev_dirty_w: 0_u32,
+      prev_dirty_h: 0_u32
     ))
   end
 
@@ -560,6 +598,14 @@ impl Hfb0Shm
   pub def raw_base_ptr -> RawPtr = @base
   pub def raw_slot_size -> UInt64 = @slot_size
 
+  pub def invalidate_dirty_history!
+    @full_sync_remaining = 2_u32
+    @prev_dirty_x = 0_u32
+    @prev_dirty_y = 0_u32
+    @prev_dirty_w = 0_u32
+    @prev_dirty_h = 0_u32
+  end
+
   # Commits a frame whose pixels were already copied lock-free into `slot_idx`.
   pub def commit_prepared_frame!(
     slot_idx: UInt32,
@@ -568,6 +614,7 @@ impl Hfb0Shm
     pixel_format: UInt32 = HFB0_FMT_BGRA
   ) -> UInt64
     return 0_u64 if !open? || width == 0_u32 || height == 0_u32
+    invalidate_dirty_history!
     fmt = if pixel_format == HFB0_FMT_RGBA then HFB0_FMT_RGBA else HFB0_FMT_BGRA end
     dst_stride = width * 4_u32
     @flags = @flags | HFB0_FLAG_DISPLAY_ENABLED
@@ -621,19 +668,79 @@ impl Hfb0Shm
 
     next_idx = hfb0_inactive_slot((@active_index & 1_u32).to_u64).to_u32
     dst_off = if next_idx == 0_u32 then @buf0_offset else @buf1_offset end
+    fmt = if pixel_format == HFB0_FMT_RGBA then HFB0_FMT_RGBA else HFB0_FMT_BGRA end
 
-    if stride.to_u64 == row_bytes
-      kvm_abi.mem_copy(@base, dst_off, src_ptr, 0_u64, row_bytes * height.to_u64)
-    else
-      row = 0_u64
-      src_s = stride.to_u64
-      while row < height.to_u64
-        kvm_abi.mem_copy(@base, dst_off + row * row_bytes, src_ptr, row * src_s, row_bytes)
-        row += 1_u64
+    if width != @width || height != @height || fmt != @pixel_format
+      @full_sync_remaining = 2_u32
+      @prev_dirty_w = 0_u32
+      @prev_dirty_h = 0_u32
+    end
+
+    w64 = width.to_u64
+    h64 = height.to_u64
+    src_s = stride.to_u64
+    cur_valid = hfb0_dirty_rect_valid?(dirty_x.to_u64, dirty_y.to_u64, dirty_w.to_u64, dirty_h.to_u64, w64, h64)
+    mut do_full = @full_sync_remaining > 0_u32 || !cur_valid
+    mut ux: UInt64 = dirty_x.to_u64
+    mut uy: UInt64 = dirty_y.to_u64
+    mut uw: UInt64 = dirty_w.to_u64
+    mut uh: UInt64 = dirty_h.to_u64
+    if !do_full
+      if hfb0_dirty_rect_valid?(@prev_dirty_x.to_u64, @prev_dirty_y.to_u64, @prev_dirty_w.to_u64, @prev_dirty_h.to_u64, w64, h64)
+        ux0 = hfb0_rect_union_min(ux, @prev_dirty_x.to_u64)
+        uy0 = hfb0_rect_union_min(uy, @prev_dirty_y.to_u64)
+        ux1 = hfb0_rect_union_max(ux + uw, @prev_dirty_x.to_u64 + @prev_dirty_w.to_u64)
+        uy1 = hfb0_rect_union_max(uy + uh, @prev_dirty_y.to_u64 + @prev_dirty_h.to_u64)
+        ux = ux0
+        uy = uy0
+        uw = ux1 - ux0
+        uh = uy1 - uy0
+      end
+      if uw * uh * 4_u64 >= w64 * h64 * 3_u64
+        do_full = true
       end
     end
 
-    fmt = if pixel_format == HFB0_FMT_RGBA then HFB0_FMT_RGBA else HFB0_FMT_BGRA end
+    if do_full
+      if src_s == row_bytes
+        kvm_abi.mem_copy(@base, dst_off, src_ptr, 0_u64, row_bytes * h64)
+      else
+        row = 0_u64
+        while row < h64
+          kvm_abi.mem_copy(@base, dst_off + row * row_bytes, src_ptr, row * src_s, row_bytes)
+          row += 1_u64
+        end
+      end
+      if @full_sync_remaining > 0_u32
+        @full_sync_remaining -= 1_u32
+      end
+    else
+      if ux == 0_u64 && uw == w64 && src_s == row_bytes
+        kvm_abi.mem_copy(@base, dst_off + uy * row_bytes, src_ptr, uy * row_bytes, uh * row_bytes)
+      else
+        x_bytes = ux * 4_u64
+        copy_w_bytes = uw * 4_u64
+        row = 0_u64
+        while row < uh
+          ry = uy + row
+          kvm_abi.mem_copy(@base, dst_off + ry * row_bytes + x_bytes, src_ptr, ry * src_s + x_bytes, copy_w_bytes)
+          row += 1_u64
+        end
+      end
+    end
+
+    if cur_valid
+      @prev_dirty_x = dirty_x
+      @prev_dirty_y = dirty_y
+      @prev_dirty_w = dirty_w
+      @prev_dirty_h = dirty_h
+    else
+      @prev_dirty_x = 0_u32
+      @prev_dirty_y = 0_u32
+      @prev_dirty_w = width
+      @prev_dirty_h = height
+    end
+
     dst_stride = row_bytes.to_u32
     @flags = @flags | HFB0_FLAG_DISPLAY_ENABLED
     @width = width

@@ -562,7 +562,7 @@ pub def buffer_all_zero_simd?(ptr: RawPtr, len: UInt64) -> Bool
   end
 end
 
-def pread_exact(fd: Int32, dst_ptr: RawPtr, len: UInt64, offset: UInt64) -> Bool
+pub def pread_exact(fd: Int32, dst_ptr: RawPtr, len: UInt64, offset: UInt64) -> Bool
   done = 0_u64
   while done < len
     n = kvm_abi.pread_fd(fd, kvm_abi.ptr_offset(dst_ptr, done), len - done, offset + done)
@@ -577,7 +577,7 @@ def pread_exact(fd: Int32, dst_ptr: RawPtr, len: UInt64, offset: UInt64) -> Bool
   true
 end
 
-def pwrite_exact(fd: Int32, src_ptr: RawPtr, len: UInt64, offset: UInt64) -> Bool
+pub def pwrite_exact(fd: Int32, src_ptr: RawPtr, len: UInt64, offset: UInt64) -> Bool
   done = 0_u64
   while done < len
     n = kvm_abi.pwrite_fd(fd, kvm_abi.ptr_offset(src_ptr, done), len - done, offset + done)
@@ -1194,6 +1194,58 @@ impl HdiImage
 
   pub def data_fd_raw -> Int32
     @data_fd
+  end
+
+  pub def tier1_direct_fd -> Int32
+    if open? && @tier1_fast then @data_fd else -1_i32 end
+  end
+
+  pub def meta_fd_raw -> Int32
+    @meta_fd
+  end
+
+  pub def needs_superblock_commit? -> Bool
+    open? && !@read_only && (@cbt_dirty || @presence_dirty)
+  end
+
+  pub def mark_dirty_range!(offset: UInt64, len: UInt64)
+    mark_range_dirty!(offset, len)
+  end
+
+  # Phase 1 of lock-free HDI superblock commit: writes dirty bitmaps to @meta_fd without blocking fdatasync.
+  # Caller MUST run `linux_fdatasync(meta_fd)` outside any global VM lock before calling `stage_superblock_slot_for_sync!`.
+  pub def stage_bitmaps_for_sync! -> Int32
+    return -1_i32 unless open?
+    return -1_i32 if @read_only
+    if @cbt_dirty && @cbt_bitmap.size > 0_u64
+      return -1_i32 unless pwrite_exact(@meta_fd, @cbt_bitmap.as_ptr, @cbt_bitmap.size, @sb.cbt_offset)
+      @cbt_dirty = false
+    end
+    if @presence_dirty && @presence_bitmap.size > 0_u64
+      return -1_i32 unless pwrite_exact(@meta_fd, @presence_bitmap.as_ptr, @presence_bitmap.size, @sb.presence_offset)
+      @presence_dirty = false
+    end
+    @meta_fd
+  end
+
+  # Phase 2 of lock-free HDI superblock commit: writes next ping-pong superblock slot without blocking fdatasync.
+  # Caller MUST run `linux_fdatasync(meta_fd)` outside any global VM lock to finish the commit.
+  pub def stage_superblock_slot_for_sync! -> Int32
+    return -1_i32 unless open?
+    return -1_i32 if @read_only
+    next_gen = @sb.generation + 1_u64
+    @sb.generation = next_gen
+    slot_off = hdi_superblock_slot_offset(next_gen)
+    slot_bytes = @sb.serialize
+    if @atomic_meta_writes
+      rc = linux_pwritev2_ptr(@meta_fd, slot_bytes.as_ptr, HDI_SLOT_SIZE, slot_off, RWF_ATOMIC)
+      if rc == HDI_SLOT_SIZE.to_i64
+        return @meta_fd
+      end
+      @atomic_meta_writes = false
+    end
+    return -1_i32 unless pwrite_exact(@meta_fd, slot_bytes.as_ptr, HDI_SLOT_SIZE, slot_off)
+    @meta_fd
   end
 
   pub def allocated_bytes -> UInt64
