@@ -695,7 +695,8 @@ pub struct VirtualMachine
   last_hfb0_seq: UInt64
   io_wake_fd: Int32
   defer_blk_io: Bool
-  pending_blk_io: virtio.PendingBlkIo
+  pending_blk_io_q: Array[virtio.PendingBlkIo]
+  pending_ahci_io_q: Array[ahci.PendingAhciIo]
   uefi_booted: Bool
   vcpus_drained: Bool
   last_error: String
@@ -1400,7 +1401,8 @@ impl VirtualMachine
       last_hfb0_seq: 0_u64,
       io_wake_fd: -1_i32,
       defer_blk_io: false,
-      pending_blk_io: virtio.PendingBlkIo.empty,
+      pending_blk_io_q: Array[virtio.PendingBlkIo].new,
+      pending_ahci_io_q: Array[ahci.PendingAhciIo].new,
       uefi_booted: false,
       vcpus_drained: true,
       last_error: "".to_string,
@@ -2343,7 +2345,14 @@ impl VirtualMachine
       @hpet.mmio_write!(addr, len, val)
     elsif reg.kind == DEV_KIND_AHCI
       if @ahci_devices.size > 0_u64
-        @ahci_devices[0].mmio_write!(addr, len, val, mut @mem)
+        if @defer_blk_io
+          pending_ahci = @ahci_devices[0].mmio_write_defer_io!(addr, len, val, mut @mem, true)
+          if pending_ahci.active
+            @pending_ahci_io_q.push!(take pending_ahci)
+          end
+        else
+          @ahci_devices[0].mmio_write!(addr, len, val, mut @mem)
+        end
         sync_pci_gsi_level!(@ahci_irq_line)
         poll_audio_fast!
       end
@@ -2412,11 +2421,11 @@ impl VirtualMachine
         span = virtio_mem_span
         irq_needed = false
         if kind == VSLOT_BLK && didx < @blk_devices.size
-          if @defer_blk_io && !@pending_blk_io.active
+          if @defer_blk_io
             (blk_irq, pending_io) = @blk_devices[didx].mmio_write_defer_io!(off, len, val, span, sidx, didx, true)
             irq_needed = blk_irq
             if pending_io.active
-              @pending_blk_io = take pending_io
+              @pending_blk_io_q.push!(take pending_io)
             end
           else
             irq_needed = @blk_devices[didx].mmio_write!(off, len, val, span)
@@ -2837,12 +2846,10 @@ impl VirtualMachine
   end
 
   pub def take_pending_blk_io! -> virtio.PendingBlkIo
-    if !@pending_blk_io.active
+    if @pending_blk_io_q.size == 0_u64
       return virtio.PendingBlkIo.empty
     end
-    out = take @pending_blk_io
-    @pending_blk_io = virtio.PendingBlkIo.empty
-    out
+    @pending_blk_io_q.pop!
   end
 
   pub def hdi_blk_needs_superblock_commit?(blk_idx: UInt64) -> Bool
@@ -2874,6 +2881,39 @@ impl VirtualMachine
       vec = queue_msix_vector_for_slot(io.slot_idx, 0_u16)
       deliver_msix_or_intx!(io.slot_idx, vec)
     end
+    poll_audio_fast!
+    take next_io
+  end
+
+  pub def take_pending_ahci_io! -> ahci.PendingAhciIo
+    if @pending_ahci_io_q.size == 0_u64
+      return ahci.PendingAhciIo.empty
+    end
+    @pending_ahci_io_q.pop!
+  end
+
+  pub def hdi_ahci_needs_superblock_commit?(port_idx: UInt64) -> Bool
+    return false if @ahci_devices.size == 0_u64
+    @ahci_devices[0].port_hdi_needs_superblock_commit?(port_idx)
+  end
+
+  pub def hdi_ahci_stage_bitmaps!(port_idx: UInt64) -> Int32
+    return -1_i32 if @ahci_devices.size == 0_u64
+    @ahci_devices[0].port_hdi_stage_bitmaps_for_sync!(port_idx)
+  end
+
+  pub def hdi_ahci_stage_superblock_slot!(port_idx: UInt64) -> Int32
+    return -1_i32 if @ahci_devices.size == 0_u64
+    @ahci_devices[0].port_hdi_stage_superblock_slot_for_sync!(port_idx)
+  end
+
+  # Completes a deferred AHCI SATA I/O (posting D2H/PIO FIS + syncing INTx IRQ) and pops the next
+  # queued AHCI command slot if any, returning the next `PendingAhciIo` for lock-free execution.
+  pub def finish_pending_ahci_io!(io: ahci.PendingAhciIo, io_ok: Bool) -> ahci.PendingAhciIo
+    return ahci.PendingAhciIo.empty if !io.active || @ahci_devices.size == 0_u64
+    _ = @ahci_devices[0].complete_pending_io!(io, io_ok, mut @mem)
+    (_, next_io) = @ahci_devices[0].process_pending_defer_io!(mut @mem, @defer_blk_io)
+    sync_pci_gsi_level!(@ahci_irq_line)
     poll_audio_fast!
     take next_io
   end

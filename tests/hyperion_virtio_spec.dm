@@ -20,8 +20,10 @@ import std.io.fs as fs
 import src.kvm_abi as kvm_abi
 import src.memory as memory
 import src.virtio as virtio
+import src.ahci as ahci
 import src.fb_shm as fb_shm
 import src.hdi as hdi
+import src.vmm as vmm
 import hyperion_spec_helpers as h
 
 def make_low_span(mem: memory.GuestMemory) -> virtio.VirtioMemSpan
@@ -563,5 +565,171 @@ describe "VirtioNet, VirtioChannel, VirtioInput, VirtioBalloon, and VirtioGpu2d"
 
     hfb.close!
     _ = kvm_abi.unlink_path(shm_path)
+  end
+
+  it "runs end-to-end VirtualMachine take_pending_blk_io! and take_pending_ahci_io! with zero UAF/double-free" do
+    vblk_path = "/tmp/hyperion_vmm_defer_vblk.hdi"
+    sata_path = "/tmp/hyperion_vmm_defer_sata.hdi"
+    _ = kvm_abi.unlink_path(vblk_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(vblk_path))
+    _ = kvm_abi.unlink_path(sata_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(sata_path))
+    match hdi.HdiImage.create(vblk_path, 65536_u64)
+      when Ok(img) then img.close!
+      when Err(_)  then expect(false).to_be_true; return 0
+    end
+    match hdi.HdiImage.create(sata_path, 65536_u64)
+      when Ok(img) then img.close!
+      when Err(_)  then expect(false).to_be_true; return 0
+    end
+
+    mut cfg = vmm.VmConfig.new_default("vmm-defer-io", 1_u32, 32_u64)
+    cfg.use_q35 = true
+    cfg.serial_stdout = false
+    cfg.disks.push!(vmm.VmDiskSpec.raw_disk(vblk_path, "vblk0", "writeback", "virtio"))
+    cfg.disks.push!(vmm.VmDiskSpec.raw_disk(sata_path, "sata0", "writeback", "ahci"))
+    mut vm = match vmm.VirtualMachine.create(take cfg)
+      when Ok(v)  then v
+      when Err(_) then expect(false).to_be_true; return 0
+    end
+    vm.set_defer_blk_io!(true)
+
+    # --- 1) End-to-end VirtualMachine VirtIO-Blk MMIO kick -> take_pending_blk_io! -> finish_pending_blk_io! ---
+    mut blk_bar4 = 0_u64
+    mut si = 0_u64
+    while si < vm.virtio_slots.size
+      if vm.virtio_slots[si].kind == vmm.VSLOT_BLK
+        blk_bar4 = vm.virtio_slots[si].bar4_base
+        break
+      end
+      si += 1_u64
+    end
+    expect(blk_bar4 != 0_u64).to_be_true
+
+    desc = 0x10000_u64; avail = 0x12000_u64; used = 0x14000_u64
+    hdr = 0x20000_u64; wbuf = 0x21000_u64; rbuf = 0x22000_u64; st = 0x23000_u64
+    vm.handle_mmio_write!(blk_bar4 + 0x16_u64, 2_u32, 0_u64)
+    vm.handle_mmio_write!(blk_bar4 + 0x20_u64, 4_u32, desc)
+    vm.handle_mmio_write!(blk_bar4 + 0x28_u64, 4_u32, avail)
+    vm.handle_mmio_write!(blk_bar4 + 0x30_u64, 4_u32, used)
+    vm.handle_mmio_write!(blk_bar4 + 0x1C_u64, 2_u32, 1_u64)
+
+    # Write sector 3 = 0xDEAD_BEEF via VM MMIO notify
+    h.ok_unit!(vm.mem.write_u32!(hdr, virtio.VIRTIO_BLK_T_OUT))
+    h.ok_unit!(vm.mem.write_u64!(hdr + 8_u64, 3_u64))
+    h.ok_unit!(vm.mem.write_u32!(wbuf, 0xDEAD_BEEF_u32))
+    h.ok_unit!(vm.mem.write_u8!(st, 0xFF_u8))
+    h.vq_write_desc!(mut vm.mem, desc, 0_u16, hdr, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut vm.mem, desc, 1_u16, wbuf, 512_u32, virtio.VIRTQ_DESC_F_NEXT, 2_u16)
+    h.vq_write_desc!(mut vm.mem, desc, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut vm.mem, avail, 0_u16, 0_u16, 1_u16)
+    vm.handle_mmio_write!(blk_bar4 + 0x1000_u64, 2_u32, 0_u64)
+
+    # Exact take_pending_blk_io! call that previously hit the `take @field` UAF!
+    mut pend_b = vm.take_pending_blk_io!
+    expect(pend_b.active).to_be_true
+    expect(pend_b.segs.size).to_eq(1_u64)
+    expect(pend_b.segs[0].disk_off).to_eq(1536_u64)
+    expect(pend_b.segs[0].len).to_eq(512_u64)
+    expect(virtio.execute_pending_blk_io_unlocked(pend_b)).to_be_true
+    pend_b = vm.finish_pending_blk_io!(pend_b, true)
+    expect(pend_b.active).to_be_false
+    expect(vm.mem.read_u8(st)).to_be_ok_eq(virtio.VIRTIO_BLK_S_OK)
+
+    # Read sector 3 back through VM MMIO notify + take_pending_blk_io! -> 0xDEAD_BEEF
+    h.ok_unit!(vm.mem.write_u32!(hdr, virtio.VIRTIO_BLK_T_IN))
+    h.ok_unit!(vm.mem.write_u64!(hdr + 8_u64, 3_u64))
+    h.ok_unit!(vm.mem.write_u32!(rbuf, 0_u32))
+    h.ok_unit!(vm.mem.write_u8!(st, 0xFF_u8))
+    h.vq_write_desc!(mut vm.mem, desc, 0_u16, hdr, 16_u32, virtio.VIRTQ_DESC_F_NEXT, 1_u16)
+    h.vq_write_desc!(mut vm.mem, desc, 1_u16, rbuf, 512_u32, virtio.VIRTQ_DESC_F_WRITE | virtio.VIRTQ_DESC_F_NEXT, 2_u16)
+    h.vq_write_desc!(mut vm.mem, desc, 2_u16, st, 1_u32, virtio.VIRTQ_DESC_F_WRITE, 0_u16)
+    h.vq_publish_avail!(mut vm.mem, avail, 1_u16, 0_u16, 2_u16)
+    vm.handle_mmio_write!(blk_bar4 + 0x1000_u64, 2_u32, 0_u64)
+
+    mut pend_br = vm.take_pending_blk_io!
+    expect(pend_br.active).to_be_true
+    expect(pend_br.segs.size).to_eq(1_u64)
+    expect(pend_br.segs[0].disk_off).to_eq(1536_u64)
+    expect(virtio.execute_pending_blk_io_unlocked(pend_br)).to_be_true
+    pend_br = vm.finish_pending_blk_io!(pend_br, true)
+    expect(pend_br.active).to_be_false
+    expect(vm.mem.read_u32(rbuf)).to_be_ok_eq(0xDEAD_BEEF_u32)
+
+    # --- 2) End-to-end VirtualMachine AHCI MMIO kick -> take_pending_ahci_io! -> finish_pending_ahci_io! ---
+    expect(vm.ahci_devices.size > 0_u64).to_be_true
+    abase = vm.ahci_devices[0].base_gpa
+    pbase = abase + ahci.AHCI_PORT_BASE
+    clb = 0x30000_u64; fb = 0x31000_u64; ctba = 0x32000_u64
+    awbuf = 0x34000_u64; arbuf = 0x35000_u64
+    vm.handle_mmio_write!(abase + ahci.AHCI_REG_GHC, 4_u32, (ahci.AHCI_GHC_AE | ahci.AHCI_GHC_IE).to_u64)
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_CLB, 4_u32, clb)
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_FB, 4_u32, fb)
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_IE, 4_u32, 0xFFFF_FFFF_u64)
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_CMD, 4_u32, (ahci.PORT_CMD_FRE | ahci.PORT_CMD_ST).to_u64)
+
+    # AHCI WRITE_DMA_EXT sector 5 = 0xCAFE_BABE
+    h.ok_unit!(vm.mem.write_u32!(awbuf, 0xCAFE_BABE_u32))
+    h.ok_unit!(vm.mem.write_u32!(clb + 0_u64, 5_u32 | 0x40_u32 | (1_u32 << 16_u32)))
+    h.ok_unit!(vm.mem.write_u32!(clb + 4_u64, 0_u32))
+    h.ok_unit!(vm.mem.write_u32!(clb + 8_u64, ctba.to_u32))
+    h.ok_unit!(vm.mem.write_u32!(clb + 12_u64, 0_u32))
+    h.ok_unit!(vm.mem.zero_range!(ctba, 160_u64))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 0_u64, ahci.FIS_TYPE_REG_H2D))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 1_u64, 0x80_u8))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 2_u64, ahci.ATA_CMD_WRITE_DMA_EXT))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 4_u64, 5_u8))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 7_u64, 0x40_u8))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 12_u64, 1_u8))
+    h.ok_unit!(vm.mem.write_u64!(ctba + 0x80_u64, awbuf))
+    h.ok_unit!(vm.mem.write_u32!(ctba + 0x8C_u64, 511_u32))
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_CI, 4_u32, 1_u64)
+
+    mut pend_aw = vm.take_pending_ahci_io!
+    expect(pend_aw.active).to_be_true
+    expect(pend_aw.op).to_eq(ahci.AHCI_IO_OP_WRITE)
+    expect(pend_aw.segs.size).to_eq(1_u64)
+    expect(pend_aw.segs[0].disk_off).to_eq(2560_u64)
+    expect(ahci.execute_pending_ahci_io_unlocked(pend_aw)).to_be_true
+    pend_aw = vm.finish_pending_ahci_io!(pend_aw, true)
+    expect(pend_aw.active).to_be_false
+
+    # AHCI FLUSH_CACHE_EXT (HDI 2-phase superblock sync)
+    h.ok_unit!(vm.mem.write_u32!(clb + 0_u64, 5_u32))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 2_u64, ahci.ATA_CMD_FLUSH_CACHE_EXT))
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_CI, 4_u32, 1_u64)
+    mut pend_af = vm.take_pending_ahci_io!
+    expect(pend_af.active).to_be_true
+    expect(pend_af.op).to_eq(ahci.AHCI_IO_OP_FLUSH)
+    expect(ahci.execute_pending_ahci_io_unlocked(pend_af)).to_be_true
+    if vm.hdi_ahci_needs_superblock_commit?(pend_af.port_idx)
+      m1 = vm.hdi_ahci_stage_bitmaps!(pend_af.port_idx)
+      expect(m1 >= 0_i32 && hdi.linux_fdatasync(m1)).to_be_true
+      m2 = vm.hdi_ahci_stage_superblock_slot!(pend_af.port_idx)
+      expect(m2 >= 0_i32 && hdi.linux_fdatasync(m2)).to_be_true
+    end
+    pend_af = vm.finish_pending_ahci_io!(pend_af, true)
+    expect(pend_af.active).to_be_false
+
+    # AHCI READ_DMA_EXT sector 5 -> bit-exact 0xCAFE_BABE
+    h.ok_unit!(vm.mem.write_u32!(arbuf, 0_u32))
+    h.ok_unit!(vm.mem.write_u32!(clb + 0_u64, 5_u32 | (1_u32 << 16_u32)))
+    h.ok_unit!(vm.mem.write_u8!(ctba + 2_u64, ahci.ATA_CMD_READ_DMA_EXT))
+    h.ok_unit!(vm.mem.write_u64!(ctba + 0x80_u64, arbuf))
+    h.ok_unit!(vm.mem.write_u32!(ctba + 0x8C_u64, 511_u32))
+    vm.handle_mmio_write!(pbase + ahci.PORT_REG_CI, 4_u32, 1_u64)
+    mut pend_ar = vm.take_pending_ahci_io!
+    expect(pend_ar.active).to_be_true
+    expect(pend_ar.op).to_eq(ahci.AHCI_IO_OP_READ)
+    expect(ahci.execute_pending_ahci_io_unlocked(pend_ar)).to_be_true
+    pend_ar = vm.finish_pending_ahci_io!(pend_ar, true)
+    expect(pend_ar.active).to_be_false
+    expect(vm.mem.read_u32(arbuf)).to_be_ok_eq(0xCAFE_BABE_u32)
+
+    vm.shutdown_cleanup!
+    _ = kvm_abi.unlink_path(vblk_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(vblk_path))
+    _ = kvm_abi.unlink_path(sata_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(sata_path))
   end
 end

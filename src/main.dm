@@ -26,6 +26,7 @@ import acpi
 import devices
 import tpm
 import virtio
+import ahci
 import hdi
 import fb_shm
 import hda
@@ -868,6 +869,7 @@ def vcpu_worker_loop!(
       break
     end
     mut pending_io = vm_box[0].take_pending_blk_io!
+    mut pending_ahci = vm_box[0].take_pending_ahci_io!
     mtx_box[0].unlock!
 
     # Execute VirtIO-Blk pread/pwrite/fdatasync completely OUTSIDE mtx_box[0] so all other vCPUs,
@@ -897,6 +899,37 @@ def vcpu_worker_loop!(
       if stop_box[0].load != 0 && pending_io.active
         # Drain cleanly without starting new unlocked syscalls during shutdown
         pending_io = virtio.PendingBlkIo.empty
+      end
+      mtx_box[0].unlock!
+    end
+
+    # Execute AHCI SATA pread/pwrite/fdatasync (including HDI 2-phase superblock commit) completely
+    # OUTSIDE mtx_box[0] so Win11 SATA I/O never stalls other vCPUs, HFB0 frames, or HDA audio!
+    while pending_ahci.active
+      mut a_ok = ahci.execute_pending_ahci_io_unlocked(pending_ahci)
+      if a_ok && pending_ahci.op == ahci.AHCI_IO_OP_FLUSH
+        mtx_box[0].lock!
+        a_needs_sb = vm_box[0].hdi_ahci_needs_superblock_commit?(pending_ahci.port_idx)
+        a_mfd1 = if a_needs_sb then vm_box[0].hdi_ahci_stage_bitmaps!(pending_ahci.port_idx) else -1_i32 end
+        mtx_box[0].unlock!
+        if a_needs_sb
+          if a_mfd1 < 0_i32 || !hdi.linux_fdatasync(a_mfd1)
+            a_ok = false
+          else
+            mtx_box[0].lock!
+            a_mfd2 = vm_box[0].hdi_ahci_stage_superblock_slot!(pending_ahci.port_idx)
+            mtx_box[0].unlock!
+            if a_mfd2 < 0_i32 || !hdi.linux_fdatasync(a_mfd2)
+              a_ok = false
+            end
+          end
+        end
+      end
+      mtx_box[0].lock!
+      pending_ahci = vm_box[0].finish_pending_ahci_io!(pending_ahci, a_ok)
+      if stop_box[0].load != 0 && pending_ahci.active
+        # Drain cleanly without starting new unlocked syscalls during shutdown
+        pending_ahci = ahci.PendingAhciIo.empty
       end
       mtx_box[0].unlock!
     end

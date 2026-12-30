@@ -19,6 +19,7 @@ import src.kvm_abi as kvm_abi
 import src.memory as memory
 import src.qcow2 as qcow2
 import src.ahci as ahci
+import src.hdi as hdi
 import src.iso9660 as iso9660
 import src.boot as boot
 import src.acpi as acpi
@@ -309,6 +310,125 @@ describe "ahci (ICH9 SATA & ATAPI CD-ROM HBA)" do
     mem.close!
     _ = fs.remove_file(disk_path)
     _ = fs.remove_file(iso_path)
+  end
+
+  it "defers AHCI SATA read/write/flush (HDI 2-phase superblock) outside VM mutex with per-port serialization and reset guard" do
+    expect(ahci.ahci_io_op_valid?(ahci.AHCI_IO_OP_READ)).to_be_true
+    expect(ahci.ahci_io_op_valid?(ahci.AHCI_IO_OP_WRITE)).to_be_true
+    expect(ahci.ahci_io_op_valid?(ahci.AHCI_IO_OP_FLUSH)).to_be_true
+    expect(ahci.ahci_io_op_valid?(ahci.AHCI_IO_OP_NONE)).to_be_false
+
+    disk_path = "/tmp/hyperion_spec_ahci_deferred.hdi"
+    _ = kvm_abi.unlink_path(disk_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(disk_path))
+    match hdi.HdiImage.create(disk_path, 131072_u64)
+      when Ok(img) then img.close!
+      when Err(_)  then expect(false).to_be_true; return 0
+    end
+
+    base = 0xC002_0000_u64
+    mut ctrl = ahci.AhciController.create(base)
+    h.ok_unit!(ctrl.attach_disk!(0_u32, disk_path, false))
+    mut mem = ok!(memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false))
+    clb0 = 0x10000_u64; fb0 = 0x11000_u64
+    ctba0 = 0x12000_u64; ctba1 = 0x13000_u64
+    buf_w0 = 0x20000_u64; buf_w1 = 0x21000_u64; buf_r = 0x22000_u64
+    ahci_enable_port!(mut ctrl, base, 0_u64, clb0, fb0, mut mem)
+    pbase = base + ahci.AHCI_PORT_BASE
+
+    # Stage Slot 0 = WRITE_DMA_EXT (2 sectors @ LBA 4 across 2 PRDT entries)
+    h.ok_unit!(mem.write_bytes!(buf_w0, h.str_to_arr("DEFERRED-AHCI-0!")))
+    h.ok_unit!(mem.write_bytes!(buf_w1, h.str_to_arr("DEFERRED-AHCI-1!")))
+    hdr_w = 5_u32 | 0x40_u32 | (2_u32 << 16_u32)
+    h.ok_unit!(mem.write_u32!(clb0 + 0_u64, hdr_w))
+    h.ok_unit!(mem.write_u32!(clb0 + 4_u64, 0_u32))
+    h.ok_unit!(mem.write_u32!(clb0 + 8_u64, ctba0.to_u32))
+    h.ok_unit!(mem.write_u32!(clb0 + 12_u64, 0_u32))
+    h.ok_unit!(mem.zero_range!(ctba0, 160_u64))
+    h.ok_unit!(mem.write_u8!(ctba0 + 0_u64, ahci.FIS_TYPE_REG_H2D))
+    h.ok_unit!(mem.write_u8!(ctba0 + 1_u64, 0x80_u8))
+    h.ok_unit!(mem.write_u8!(ctba0 + 2_u64, ahci.ATA_CMD_WRITE_DMA_EXT))
+    h.ok_unit!(mem.write_u8!(ctba0 + 4_u64, 4_u8))
+    h.ok_unit!(mem.write_u8!(ctba0 + 7_u64, 0x40_u8))
+    h.ok_unit!(mem.write_u8!(ctba0 + 12_u64, 2_u8))
+    h.ok_unit!(mem.write_u64!(ctba0 + 0x80_u64, buf_w0))
+    h.ok_unit!(mem.write_u32!(ctba0 + 0x8C_u64, 511_u32))
+    h.ok_unit!(mem.write_u64!(ctba0 + 0x90_u64, buf_w1))
+    h.ok_unit!(mem.write_u32!(ctba0 + 0x9C_u64, 511_u32 | 0x8000_0000_u32))
+
+    # Stage Slot 1 = FLUSH_CACHE_EXT
+    hdr_f = 5_u32
+    h.ok_unit!(mem.write_u32!(clb0 + 32_u64, hdr_f))
+    h.ok_unit!(mem.write_u32!(clb0 + 36_u64, 0_u32))
+    h.ok_unit!(mem.write_u32!(clb0 + 40_u64, ctba1.to_u32))
+    h.ok_unit!(mem.write_u32!(clb0 + 44_u64, 0_u32))
+    h.ok_unit!(mem.zero_range!(ctba1, 128_u64))
+    h.ok_unit!(mem.write_u8!(ctba1 + 0_u64, ahci.FIS_TYPE_REG_H2D))
+    h.ok_unit!(mem.write_u8!(ctba1 + 1_u64, 0x80_u8))
+    h.ok_unit!(mem.write_u8!(ctba1 + 2_u64, ahci.ATA_CMD_FLUSH_CACHE_EXT))
+
+    # Issue Slot 0 -> deferred WRITE
+    pend_w = ctrl.mmio_write_defer_io!(pbase + ahci.PORT_REG_CI, 4_u32, 1_u64, mut mem, true)
+    expect(pend_w.active).to_be_true
+    expect(pend_w.op).to_eq(ahci.AHCI_IO_OP_WRITE)
+    expect(pend_w.segs.size).to_eq(2_u64)
+    expect(pend_w.segs[0].disk_off).to_eq(2048_u64)
+    expect(pend_w.segs[1].disk_off).to_eq(2560_u64)
+    expect(pend_w.ioc_triggered).to_be_true
+    expect(ctrl.port_async_io_in_flight?(0_u64)).to_be_true
+
+    # Concurrent kick of Slot 1 while Slot 0 is in flight MUST stay queued (per-port serialization)
+    pend_dup = ctrl.mmio_write_defer_io!(pbase + ahci.PORT_REG_CI, 4_u32, 2_u64, mut mem, true)
+    expect(pend_dup.active).to_be_false
+
+    # Execute WRITE unlocked -> complete -> chained next slot MUST be Slot 1 (FLUSH)
+    expect(ahci.execute_pending_ahci_io_unlocked(pend_w)).to_be_true
+    expect(ctrl.complete_pending_io!(pend_w, true, mut mem)).to_be_true
+    expect(mem.read_u32(clb0 + 4_u64)).to_be_ok_eq(1024_u32)
+    expect(ctrl.bytes_written).to_eq(1024_u64)
+
+    (_, pend_f) = ctrl.process_pending_defer_io!(mut mem, true)
+    expect(pend_f.active).to_be_true
+    expect(pend_f.op).to_eq(ahci.AHCI_IO_OP_FLUSH)
+    expect(ahci.execute_pending_ahci_io_unlocked(pend_f)).to_be_true
+    if ctrl.port_hdi_needs_superblock_commit?(0_u64)
+      mfd1 = ctrl.port_hdi_stage_bitmaps_for_sync!(0_u64)
+      expect(mfd1 >= 0_i32).to_be_true
+      expect(hdi.linux_fdatasync(mfd1)).to_be_true
+      mfd2 = ctrl.port_hdi_stage_superblock_slot_for_sync!(0_u64)
+      expect(mfd2 >= 0_i32).to_be_true
+      expect(hdi.linux_fdatasync(mfd2)).to_be_true
+    end
+    expect(ctrl.complete_pending_io!(pend_f, true, mut mem)).to_be_true
+
+    # Issue deferred READ_DMA_EXT back into buf_r and verify bit-exact data
+    h.ok_unit!(mem.zero_range!(buf_r, 1024_u64))
+    hdr_r = 5_u32 | (1_u32 << 16_u32)
+    h.ok_unit!(mem.write_u32!(clb0 + 0_u64, hdr_r))
+    h.ok_unit!(mem.write_u32!(clb0 + 4_u64, 0_u32))
+    h.ok_unit!(mem.write_u8!(ctba0 + 2_u64, ahci.ATA_CMD_READ_DMA_EXT))
+    h.ok_unit!(mem.write_u64!(ctba0 + 0x80_u64, buf_r))
+    h.ok_unit!(mem.write_u32!(ctba0 + 0x8C_u64, 1023_u32))
+    pend_r = ctrl.mmio_write_defer_io!(pbase + ahci.PORT_REG_CI, 4_u32, 1_u64, mut mem, true)
+    expect(pend_r.active).to_be_true
+    expect(pend_r.op).to_eq(ahci.AHCI_IO_OP_READ)
+    expect(ahci.execute_pending_ahci_io_unlocked(pend_r)).to_be_true
+    expect(ctrl.complete_pending_io!(pend_r, true, mut mem)).to_be_true
+    expect(h.arr_to_str(ok!(mem.read_bytes(buf_r, 16_u64)))).to_eq("DEFERRED-AHCI-0!")
+    expect(h.arr_to_str(ok!(mem.read_bytes(buf_r + 512_u64, 16_u64)))).to_eq("DEFERRED-AHCI-1!")
+    expect(ctrl.bytes_read).to_eq(1024_u64)
+
+    # Port stop (PORT_CMD_ST -> 0) while I/O in flight MUST invalidate stale completion via async_io_gen
+    pend_stale = ctrl.mmio_write_defer_io!(pbase + ahci.PORT_REG_CI, 4_u32, 1_u64, mut mem, true)
+    expect(pend_stale.active).to_be_true
+    ctrl.mmio_write!(pbase + ahci.PORT_REG_CMD, 4_u32, ahci.PORT_CMD_FRE.to_u64, mut mem)
+    expect(ctrl.port_async_io_in_flight?(0_u64)).to_be_false
+    expect(ctrl.complete_pending_io!(pend_stale, true, mut mem)).to_be_false
+
+    ctrl.close!
+    mem.close!
+    _ = kvm_abi.unlink_path(disk_path)
+    _ = kvm_abi.unlink_path(hdi.data_path_for(disk_path))
   end
 end
 

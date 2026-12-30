@@ -24,6 +24,7 @@ module HyperionAhci
 import kvm_abi
 import memory
 import qcow2
+import hdi
 
 # ============================================================================
 # PCI & AHCI 1.3.1 Constants
@@ -39,6 +40,12 @@ pub const AHCI_MAX_PRDT_ENTRIES: UInt64 = 65535_u64
 
 pub const AHCI_SECTOR_SIZE_SATA: UInt64 = 512_u64
 pub const AHCI_SECTOR_SIZE_ATAPI: UInt64 = 2048_u64
+
+# Deferred Lock-Free SATA I/O Operations (executed outside global VM mutex)
+pub const AHCI_IO_OP_NONE: UInt32 = 0_u32
+pub const AHCI_IO_OP_READ: UInt32 = 1_u32
+pub const AHCI_IO_OP_WRITE: UInt32 = 2_u32
+pub const AHCI_IO_OP_FLUSH: UInt32 = 3_u32
 
 # Global HBA Register Offsets (0x00..0x2B)
 pub const AHCI_REG_CAP: UInt64 = 0x00_u64
@@ -253,6 +260,89 @@ pub verified total def ahci_sector_to_byte_offset(lba: UInt64, sector_size: UInt
   end
 end
 
+pub verified total def ahci_io_op_valid?(op: UInt32) -> res: Bool
+  ensures res == (op == 1 || op == 2 || op == 3)
+
+  op == 1 || op == 2 || op == 3
+end
+
+# ============================================================================
+# Deferred Lock-Free SATA I/O Descriptor (Executed Outside VM Mutex)
+# ============================================================================
+
+pub struct PendingAhciSeg
+  disk_off: UInt64
+  host_ptr: RawPtr
+  len: UInt64
+end
+
+pub struct PendingAhciIo
+  active: Bool
+  port_idx: UInt64
+  slot_idx: UInt64
+  io_gen: UInt64
+  op: UInt32
+  hdr_gpa: UInt64
+  total_bytes: UInt64
+  ioc_triggered: Bool
+  is_pio: Bool
+  data_fd: Int32
+  use_fdatasync: Bool
+  segs: Array[PendingAhciSeg]
+end
+
+impl PendingAhciIo
+  pub def empty -> PendingAhciIo
+    PendingAhciIo.new(
+      active: false,
+      port_idx: 0_u64,
+      slot_idx: 0_u64,
+      io_gen: 0_u64,
+      op: AHCI_IO_OP_NONE,
+      hdr_gpa: 0_u64,
+      total_bytes: 0_u64,
+      ioc_triggered: false,
+      is_pio: false,
+      data_fd: -1_i32,
+      use_fdatasync: true,
+      segs: Array[PendingAhciSeg].new
+    )
+  end
+end
+
+# Executes a deferred AHCI SATA read/write/flush syscall completely OUTSIDE the global VM mutex.
+pub def execute_pending_ahci_io_unlocked(io: PendingAhciIo) -> Bool
+  return true if !io.active
+  return false if io.data_fd < 0_i32
+  if io.op == AHCI_IO_OP_READ
+    i = 0_u64
+    while i < io.segs.size
+      seg = io.segs[i]
+      if seg.len > 0_u64
+        return false unless hdi.pread_exact(io.data_fd, seg.host_ptr, seg.len, seg.disk_off)
+      end
+      i += 1_u64
+    end
+    return true
+  elsif io.op == AHCI_IO_OP_WRITE
+    i = 0_u64
+    while i < io.segs.size
+      seg = io.segs[i]
+      if seg.len > 0_u64
+        return false unless hdi.pwrite_exact(io.data_fd, seg.host_ptr, seg.len, seg.disk_off)
+      end
+      i += 1_u64
+    end
+    return true
+  elsif io.op == AHCI_IO_OP_FLUSH
+    if io.use_fdatasync
+      return hdi.linux_fdatasync(io.data_fd)
+    end
+    return kvm_abi.fsync_fd(io.data_fd) >= 0_i32
+  end
+  false
+end
+
 # ============================================================================
 # Public Types
 # ============================================================================
@@ -312,6 +402,8 @@ struct AhciPort
   in_reset: Bool
   initial_fis_posted: Bool
   multiple_sectors: UInt8
+  async_io_in_flight: Bool
+  async_io_gen: UInt64
 end
 
 # ============================================================================
@@ -500,7 +592,9 @@ impl AhciPort
       ci: 0_u32,
       in_reset: false,
       initial_fis_posted: false,
-      multiple_sectors: 16_u8
+      multiple_sectors: 16_u8,
+      async_io_in_flight: false,
+      async_io_gen: 0_u64
     )
   end
 
@@ -563,6 +657,8 @@ impl AhciPort
     @in_reset = false
     @initial_fis_posted = false
     @multiple_sectors = 16_u8
+    @async_io_in_flight = false
+    @async_io_gen += 1_u64
     reset_link_state!
   end
 
@@ -599,6 +695,8 @@ impl AhciPort
   end
 
   def close_image!
+    @async_io_in_flight = false
+    @async_io_gen += 1_u64
     @image.close!
   end
 end
@@ -975,6 +1073,8 @@ impl AhciController
         new_cmd = new_cmd & (PORT_CMD_CR ^ 0xFFFF_FFFF_u32)
         @ports[p].ci = 0_u32
         @ports[p].sact = 0_u32
+        @ports[p].async_io_in_flight = false
+        @ports[p].async_io_gen += 1_u64
       end
       # Command List Override (CLO, bit 3): clears BSY & DRQ then self-clears
       if (val & PORT_CMD_CLO) != 0_u32
@@ -991,6 +1091,8 @@ impl AhciController
         @ports[p].ssts = 0_u32
         @ports[p].ci = 0_u32
         @ports[p].sact = 0_u32
+        @ports[p].async_io_in_flight = false
+        @ports[p].async_io_gen += 1_u64
       elsif det == 4_u32
         # Interface disabled
         @ports[p].in_reset = false
@@ -1046,8 +1148,16 @@ impl AhciController
     _ = process_pending!(mut mem)
   end
 
-  # Process any pending initial D2H signature FIS posts and issued command slots
-  pub def process_pending!(mut mem: memory.GuestMemory) -> Bool
+  # MMIO write that defers SATA disk read/write/flush syscalls for lock-free execution outside mtx_box[0].
+  pub def mmio_write_defer_io!(addr: UInt64, len: UInt32, val: UInt64, mut mem: memory.GuestMemory, allow_defer: Bool) -> PendingAhciIo
+    mmio_write_reg!(addr, len, val)
+    (_, pend) = process_pending_defer_io!(mut mem, allow_defer)
+    take pend
+  end
+
+  # Process pending initial D2H signature FIS posts and issued command slots, optionally deferring
+  # heavy SATA disk pread/pwrite/fdatasync syscalls into a returned `PendingAhciIo`.
+  pub def process_pending_defer_io!(mut mem: memory.GuestMemory, allow_defer: Bool) -> (Bool, PendingAhciIo)
     did_work = false
     p = 0_u64
     while p < @ports.size
@@ -1061,15 +1171,19 @@ impl AhciController
         end
       end
 
-      # Execute all issued command slots when ST is active
-      if ((@ports[p].cmd_reg & PORT_CMD_ST) != 0_u32) && (@ports[p].ci != 0_u32)
+      # Execute issued command slots when ST is active and no unlocked I/O is already in flight on this port
+      if ((@ports[p].cmd_reg & PORT_CMD_ST) != 0_u32) && (@ports[p].ci != 0_u32) && !@ports[p].async_io_in_flight
         slot = 0_u64
         while slot < AHCI_MAX_SLOTS
           bit: UInt32 = 1_u32 << slot.to_u32
           if (@ports[p].ci & bit) != 0_u32
             # Record Current Command Slot (CCS, bits 12:8 of PxCMD)
             @ports[p].cmd_reg = (@ports[p].cmd_reg & (0x0000_1F00_u32 ^ 0xFFFF_FFFF_u32)) | (slot.to_u32 << 8_u32)
-            execute_slot!(p, slot, mut mem)
+            pend = execute_slot_defer!(p, slot, mut mem, allow_defer)
+            if pend.active
+              update_hba_is!
+              return (did_work, take pend)
+            end
             @ports[p].ci = @ports[p].ci & (bit ^ 0xFFFF_FFFF_u32)
             @commands_completed += 1_u64
             did_work = true
@@ -1080,7 +1194,97 @@ impl AhciController
       end
       p += 1_u64
     end
+    (did_work, PendingAhciIo.empty)
+  end
+
+  # Process any pending initial D2H signature FIS posts and issued command slots synchronously
+  pub def process_pending!(mut mem: memory.GuestMemory) -> Bool
+    (did_work, _) = process_pending_defer_io!(mut mem, false)
     did_work
+  end
+
+  # Completes a deferred AHCI SATA read/write/flush after its host syscall finishes outside mtx_box[0].
+  pub def complete_pending_io!(io: PendingAhciIo, io_ok: Bool, mut mem: memory.GuestMemory) -> Bool
+    return false if !io.active || !ahci_port_valid?(io.port_idx) || io.slot_idx >= AHCI_MAX_SLOTS
+    p = io.port_idx
+    if io_ok && io.op == AHCI_IO_OP_WRITE
+      si = 0_u64
+      while si < io.segs.size
+        @ports[p].image.hdi_mark_dirty_range!(io.segs[si].disk_off, io.segs[si].len)
+        si += 1_u64
+      end
+    end
+    # If the guest reset/stopped the port while unlocked I/O was running, do not post stale FIS/IRQ.
+    if @ports[p].async_io_gen != io.io_gen
+      return false
+    end
+    @ports[p].async_io_in_flight = false
+
+    if io.op == AHCI_IO_OP_READ
+      transferred = if io_ok then io.total_bytes else 0_u64 end
+      guest_write_u32!(mut mem, io.hdr_gpa + 4_u64, transferred.to_u32)
+      @bytes_read += transferred
+      if io.ioc_triggered
+        @ports[p].is_reg = @ports[p].is_reg | PORT_IRQ_DPS
+      end
+      if !io_ok
+        post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
+      else
+        if io.is_pio
+          tc = if transferred > 65535_u64 then 512_u16 else transferred.to_u16 end
+          post_pio_setup_fis!(p, mut mem, ATA_STS_READY | ATA_STS_DRQ, ATA_STS_READY, 0_u8, tc, true, true)
+        end
+        post_ok_d2h!(p, mut mem)
+      end
+    elsif io.op == AHCI_IO_OP_WRITE
+      transferred = if io_ok then io.total_bytes else 0_u64 end
+      guest_write_u32!(mut mem, io.hdr_gpa + 4_u64, transferred.to_u32)
+      @bytes_written += transferred
+      if io.ioc_triggered
+        @ports[p].is_reg = @ports[p].is_reg | PORT_IRQ_DPS
+      end
+      if !io_ok
+        post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
+      else
+        if io.is_pio
+          tc = if transferred > 65535_u64 then 512_u16 else transferred.to_u16 end
+          post_pio_setup_fis!(p, mut mem, ATA_STS_READY | ATA_STS_DRQ, ATA_STS_READY, 0_u8, tc, false, true)
+        end
+        post_ok_d2h!(p, mut mem)
+      end
+    elsif io.op == AHCI_IO_OP_FLUSH
+      if io_ok
+        post_ok_d2h!(p, mut mem)
+      else
+        post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
+      end
+    end
+
+    bit: UInt32 = 1_u32 << io.slot_idx.to_u32
+    @ports[p].ci = @ports[p].ci & (bit ^ 0xFFFF_FFFF_u32)
+    @commands_completed += 1_u64
+    update_hba_is!
+    true
+  end
+
+  pub def port_hdi_needs_superblock_commit?(p: UInt64) -> Bool
+    return false unless ahci_port_valid?(p)
+    @ports[p].image.hdi_needs_superblock_commit?
+  end
+
+  pub def port_hdi_stage_bitmaps_for_sync!(p: UInt64) -> Int32
+    return -1_i32 unless ahci_port_valid?(p)
+    @ports[p].image.hdi_stage_bitmaps_for_sync!
+  end
+
+  pub def port_hdi_stage_superblock_slot_for_sync!(p: UInt64) -> Int32
+    return -1_i32 unless ahci_port_valid?(p)
+    @ports[p].image.hdi_stage_superblock_slot_for_sync!
+  end
+
+  pub def port_async_io_in_flight?(p: UInt64) -> Bool
+    return false unless ahci_port_valid?(p)
+    @ports[p].async_io_in_flight
   end
 
   # ==========================================================================
@@ -1341,24 +1545,74 @@ impl AhciController
     PrdtTransferResult.new(bytes_transferred: transferred, ioc_triggered: ioc_hit, ok: true)
   end
 
+  # Collect validated host RawPtr scatter-gather segments from guest PRDT for lock-free pread/pwrite.
+  def collect_prdt_segs(
+    mem: memory.GuestMemory,
+    ctba: UInt64,
+    prdtl: UInt64,
+    file_off: UInt64,
+    total_bytes: UInt64
+  ) -> (UInt64, Bool, Bool, Array[PendingAhciSeg])
+    segs = Array[PendingAhciSeg].new
+    collected = 0_u64
+    ioc_hit = false
+    i = 0_u64
+    limit = if prdtl <= AHCI_MAX_PRDT_ENTRIES then prdtl else AHCI_MAX_PRDT_ENTRIES end
+
+    while i < limit && collected < total_bytes
+      ent_gpa = ctba + ahci_prdt_entry_offset(i)
+      dba_lo = match guest_read_u32(mem, ent_gpa)
+        when Some(v) then v
+        when None then return (collected, ioc_hit, false, take segs)
+      end
+      dba_hi = match guest_read_u32(mem, ent_gpa + 4_u64)
+        when Some(v) then v
+        when None then return (collected, ioc_hit, false, take segs)
+      end
+      dbc_i = match guest_read_u32(mem, ent_gpa + 12_u64)
+        when Some(v) then v
+        when None then return (collected, ioc_hit, false, take segs)
+      end
+
+      dba = (dba_hi.to_u64 << 32_u64) | (dba_lo.to_u64 & 0xFFFF_FFFE_u64)
+      seg_len = ahci_prdt_byte_count((dbc_i & 0x003F_FFFF_u32).to_u64)
+      if (dbc_i & 0x8000_0000_u32) != 0_u32
+        ioc_hit = true
+      end
+
+      rem = total_bytes - collected
+      chunk_len = if rem < seg_len then rem else seg_len end
+      host_ptr = match mem.host_ptr_for_gpa(dba, chunk_len)
+        when Some(ptr) then ptr
+        when None then return (collected, ioc_hit, false, take segs)
+      end
+
+      segs.push!(PendingAhciSeg.new(disk_off: file_off + collected, host_ptr: host_ptr, len: chunk_len))
+      collected += chunk_len
+      i += 1_u64
+    end
+
+    (collected, ioc_hit, true, take segs)
+  end
+
   # ==========================================================================
   # Command Slot Dispatcher
   # ==========================================================================
 
-  def execute_slot!(p: UInt64, slot: UInt64, mut mem: memory.GuestMemory)
-    return unless ahci_port_valid?(p) && slot < AHCI_MAX_SLOTS
+  def execute_slot_defer!(p: UInt64, slot: UInt64, mut mem: memory.GuestMemory, allow_defer: Bool) -> PendingAhciIo
+    return PendingAhciIo.empty unless ahci_port_valid?(p) && slot < AHCI_MAX_SLOTS
     hdr_gpa = @ports[p].clb_gpa + ahci_cmd_slot_offset(slot)
     dw0 = match guest_read_u32(mem, hdr_gpa)
       when Some(v) then v
-      when None then return
+      when None then return PendingAhciIo.empty
     end
     ctba_lo = match guest_read_u32(mem, hdr_gpa + 8_u64)
       when Some(v) then v
-      when None then return
+      when None then return PendingAhciIo.empty
     end
     ctba_hi = match guest_read_u32(mem, hdr_gpa + 12_u64)
       when Some(v) then v
-      when None then return
+      when None then return PendingAhciIo.empty
     end
 
     prdtl = ((dw0 >> 16_u32) & 0xFFFF_u32).to_u64
@@ -1370,16 +1624,16 @@ impl AhciController
 
     if !@ports[p].attached?
       post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
-      return
+      return PendingAhciIo.empty
     end
 
     cfis = Array[UInt8].new
     if !guest_copy_in!(mem, ctba, mut cfis, 20_u64)
       post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
-      return
+      return PendingAhciIo.empty
     end
-    return if cfis.size < 16_u64
-    return unless cfis[0] == FIS_TYPE_REG_H2D
+    return PendingAhciIo.empty if cfis.size < 16_u64
+    return PendingAhciIo.empty unless cfis[0] == FIS_TYPE_REG_H2D
 
     # Control Register H2D FIS (C bit = 0): Software Reset (SRST) sequence!
     if (cfis[1] & 0x80_u8) == 0_u8
@@ -1389,20 +1643,21 @@ impl AhciController
         @ports[p].reset_link_state!
         post_signature_fis!(p, mut mem, true)
       end
-      return
+      return PendingAhciIo.empty
     end
 
     cmd = cfis[2]
     if cmd == ATA_CMD_DEVICE_RESET
       @ports[p].reset_link_state!
       post_signature_fis!(p, mut mem, true)
-      return
+      return PendingAhciIo.empty
     end
 
     if @ports[p].is_atapi?
       execute_atapi_ata_cmd!(p, hdr_gpa, ctba, prdtl, is_atapi_hdr, cfis, mut mem)
+      PendingAhciIo.empty
     else
-      execute_sata_cmd!(p, hdr_gpa, ctba, prdtl, cfis, mut mem)
+      execute_sata_cmd_defer!(p, slot, hdr_gpa, ctba, prdtl, cfis, mut mem, allow_defer)
     end
   end
 
@@ -1457,14 +1712,16 @@ impl AhciController
     id
   end
 
-  def execute_sata_cmd!(
+  def execute_sata_cmd_defer!(
     p: UInt64,
+    slot: UInt64,
     hdr_gpa: UInt64,
     ctba: UInt64,
     prdtl: UInt64,
     cfis: Array[UInt8],
-    mut mem: memory.GuestMemory
-  )
+    mut mem: memory.GuestMemory,
+    allow_defer: Bool
+  ) -> PendingAhciIo
     cmd = cfis[2]
     lba28: UInt64 = cfis[4].to_u64 |
                     (cfis[5].to_u64 << 8_u64) |
@@ -1502,10 +1759,48 @@ impl AhciController
       cnt = if is_ext then cnt16 else cnt8 end
       if !ahci_lba_range_valid?(lba, cnt, total_sec) || lba > 0x000F_FFFF_FFFF_u64 || !@ports[p].image.open?
         post_err_d2h!(p, mut mem, ATA_ERR_IDNF)
-        return
+        return PendingAhciIo.empty
       end
       byte_off = ahci_sector_to_byte_offset(lba, AHCI_SECTOR_SIZE_SATA)
       byte_len = cnt * AHCI_SECTOR_SIZE_SATA
+      direct_fd = @ports[p].image.direct_io_fd
+      if allow_defer && direct_fd >= 0_i32 && byte_len > 0_u64
+        (bytes_col, ioc_hit, col_ok, segs) = collect_prdt_segs(mem, ctba, prdtl, byte_off, byte_len)
+        if !col_ok
+          guest_write_u32!(mut mem, hdr_gpa + 4_u64, 0_u32)
+          if ioc_hit
+            @ports[p].is_reg = @ports[p].is_reg | PORT_IRQ_DPS
+          end
+          post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
+          return PendingAhciIo.empty
+        end
+        if bytes_col == 0_u64
+          guest_write_u32!(mut mem, hdr_gpa + 4_u64, 0_u32)
+          if ioc_hit
+            @ports[p].is_reg = @ports[p].is_reg | PORT_IRQ_DPS
+          end
+          if is_pio
+            post_pio_setup_fis!(p, mut mem, ATA_STS_READY | ATA_STS_DRQ, ATA_STS_READY, 0_u8, 0_u16, true, true)
+          end
+          post_ok_d2h!(p, mut mem)
+          return PendingAhciIo.empty
+        end
+        @ports[p].async_io_in_flight = true
+        return PendingAhciIo.new(
+          active: true,
+          port_idx: p,
+          slot_idx: slot,
+          io_gen: @ports[p].async_io_gen,
+          op: AHCI_IO_OP_READ,
+          hdr_gpa: hdr_gpa,
+          total_bytes: bytes_col,
+          ioc_triggered: ioc_hit,
+          is_pio: is_pio,
+          data_fd: direct_fd,
+          use_fdatasync: @ports[p].image.is_hdi?,
+          segs: take segs
+        )
+      end
       res = prdt_dma_read_port!(p, mut mem, ctba, prdtl, byte_off, byte_len)
       guest_write_u32!(mut mem, hdr_gpa + 4_u64, res.bytes_transferred.to_u32)
       @bytes_read += res.bytes_transferred
@@ -1514,7 +1809,7 @@ impl AhciController
       end
       if !res.ok
         post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
-        return
+        return PendingAhciIo.empty
       end
       if is_pio
         tc = if res.bytes_transferred > 65535_u64 then 512_u16 else res.bytes_transferred.to_u16 end
@@ -1525,7 +1820,7 @@ impl AhciController
           cmd == ATA_CMD_WRITE_DMA_EXT || cmd == ATA_CMD_WRITE_SECTORS_EXT || cmd == ATA_CMD_WRITE_MULT_EXT
       if @ports[p].readonly || !@ports[p].image.open?
         post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
-        return
+        return PendingAhciIo.empty
       end
       is_ext = (cmd == ATA_CMD_WRITE_DMA_EXT || cmd == ATA_CMD_WRITE_SECTORS_EXT || cmd == ATA_CMD_WRITE_MULT_EXT)
       is_pio = (cmd == ATA_CMD_WRITE_SECTORS || cmd == ATA_CMD_WRITE_SECTORS_EXT ||
@@ -1534,10 +1829,48 @@ impl AhciController
       cnt = if is_ext then cnt16 else cnt8 end
       if !ahci_lba_range_valid?(lba, cnt, total_sec) || lba > 0x000F_FFFF_FFFF_u64
         post_err_d2h!(p, mut mem, ATA_ERR_IDNF)
-        return
+        return PendingAhciIo.empty
       end
       byte_off = ahci_sector_to_byte_offset(lba, AHCI_SECTOR_SIZE_SATA)
       byte_len = cnt * AHCI_SECTOR_SIZE_SATA
+      direct_fd = @ports[p].image.direct_io_fd
+      if allow_defer && direct_fd >= 0_i32 && byte_len > 0_u64
+        (bytes_col, ioc_hit, col_ok, segs) = collect_prdt_segs(mem, ctba, prdtl, byte_off, byte_len)
+        if !col_ok
+          guest_write_u32!(mut mem, hdr_gpa + 4_u64, 0_u32)
+          if ioc_hit
+            @ports[p].is_reg = @ports[p].is_reg | PORT_IRQ_DPS
+          end
+          post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
+          return PendingAhciIo.empty
+        end
+        if bytes_col == 0_u64
+          guest_write_u32!(mut mem, hdr_gpa + 4_u64, 0_u32)
+          if ioc_hit
+            @ports[p].is_reg = @ports[p].is_reg | PORT_IRQ_DPS
+          end
+          if is_pio
+            post_pio_setup_fis!(p, mut mem, ATA_STS_READY | ATA_STS_DRQ, ATA_STS_READY, 0_u8, 0_u16, false, true)
+          end
+          post_ok_d2h!(p, mut mem)
+          return PendingAhciIo.empty
+        end
+        @ports[p].async_io_in_flight = true
+        return PendingAhciIo.new(
+          active: true,
+          port_idx: p,
+          slot_idx: slot,
+          io_gen: @ports[p].async_io_gen,
+          op: AHCI_IO_OP_WRITE,
+          hdr_gpa: hdr_gpa,
+          total_bytes: bytes_col,
+          ioc_triggered: ioc_hit,
+          is_pio: is_pio,
+          data_fd: direct_fd,
+          use_fdatasync: @ports[p].image.is_hdi?,
+          segs: take segs
+        )
+      end
       res = prdt_dma_write_port!(p, mut mem, ctba, prdtl, byte_off, byte_len)
       guest_write_u32!(mut mem, hdr_gpa + 4_u64, res.bytes_transferred.to_u32)
       @bytes_written += res.bytes_transferred
@@ -1546,7 +1879,7 @@ impl AhciController
       end
       if !res.ok
         post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
-        return
+        return PendingAhciIo.empty
       end
       if is_pio
         tc = if res.bytes_transferred > 65535_u64 then 512_u16 else res.bytes_transferred.to_u16 end
@@ -1555,6 +1888,24 @@ impl AhciController
       post_ok_d2h!(p, mut mem)
     elsif cmd == ATA_CMD_FLUSH_CACHE || cmd == ATA_CMD_FLUSH_CACHE_EXT
       if @ports[p].image.open? && !@ports[p].readonly
+        ffd = @ports[p].image.flush_data_fd
+        if allow_defer && ffd >= 0_i32
+          @ports[p].async_io_in_flight = true
+          return PendingAhciIo.new(
+            active: true,
+            port_idx: p,
+            slot_idx: slot,
+            io_gen: @ports[p].async_io_gen,
+            op: AHCI_IO_OP_FLUSH,
+            hdr_gpa: hdr_gpa,
+            total_bytes: 0_u64,
+            ioc_triggered: false,
+            is_pio: false,
+            data_fd: ffd,
+            use_fdatasync: @ports[p].image.is_hdi?,
+            segs: Array[PendingAhciSeg].new
+          )
+        end
         _ = @ports[p].image.flush!
       end
       post_ok_d2h!(p, mut mem)
@@ -1597,6 +1948,7 @@ impl AhciController
     else
       post_err_d2h!(p, mut mem, ATA_ERR_ABRT)
     end
+    PendingAhciIo.empty
   end
 
   # ==========================================================================
