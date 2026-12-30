@@ -2828,7 +2828,8 @@ impl VirtualMachine
   end
 
   # Polls kernel vhost-vsock RX (q0) & TX (q1) call eventfds and delivers each
-  # queue's exact MSI-X vector (or shared INTx fallback) with zero dropped TX IRQs.
+  # queue's exact MSI-X vector (coalescing shared vectors such as Windows viosock.sys
+  # MessageNumberLimit=1 vector 0, or falling back to shared INTx) with zero dropped TX IRQs.
   pub def poll_vsock_irqs! -> Bool
     return false if @vsock_devices.size == 0_u64
     return false unless @vsock_devices[0].poll_call_events!
@@ -2837,14 +2838,16 @@ impl VirtualMachine
     vi = 0_u64
     while vi < @virtio_slots.size
       if @virtio_slots[vi].kind == VSLOT_VSOCK
+        rx_vec = queue_msix_vector_for_slot(vi, 0_u16)
+        tx_vec = queue_msix_vector_for_slot(vi, 1_u16)
         if rx_p
-          deliver_msix_or_intx!(vi, queue_msix_vector_for_slot(vi, 0_u16))
+          deliver_msix_or_intx!(vi, rx_vec)
         end
-        if tx_p
-          deliver_msix_or_intx!(vi, queue_msix_vector_for_slot(vi, 1_u16))
+        if tx_p && (!rx_p || tx_vec != rx_vec)
+          deliver_msix_or_intx!(vi, tx_vec)
         end
         if !rx_p && !tx_p
-          deliver_msix_or_intx!(vi, queue_msix_vector_for_slot(vi, 0_u16))
+          deliver_msix_or_intx!(vi, rx_vec)
         end
         return true
       end

@@ -588,6 +588,7 @@ impl VirtioVsockPci
   pub def active? -> Bool = @vhost_active
   pub def vhost_open? -> Bool = @vhost.open?
   pub def driver_ok? -> Bool = (@device_status & VSOCK_STATUS_DRIVER_OK) != 0_u8
+  pub def device_status -> UInt8 = @device_status
   pub def irq_asserted? -> Bool = @isr_status != 0_u8
   pub def needs_activation? -> Bool = @pending_activate
   pub def needs_deactivation? -> Bool = @pending_deactivate
@@ -595,6 +596,7 @@ impl VirtioVsockPci
   pub def rx_call_fd -> Int32 = @rx_call_fd
   pub def tx_kick_fd -> Int32 = @tx_kick_fd
   pub def tx_call_fd -> Int32 = @tx_call_fd
+  pub def msix_config_vector -> UInt16 = @msix_config
 
   pub def queue_msix_vector(qidx: UInt16) -> UInt16
     return 0xFFFF_u16 if qidx.to_u64 >= @queues.size
@@ -623,10 +625,13 @@ impl VirtioVsockPci
   end
 
   # Wires guest RX (0) and TX (1) virtqueues into kernel `/dev/vhost-vsock` and starts packet flow.
+  # Keeps `@pending_activate = true` on any error (e.g. queues not ready yet) so a subsequent
+  # queue_enable or notify kick can retry activation cleanly instead of wedging vsock.
   pub def activate!(mem: memory.GuestMemory) -> Result[Unit, String]
-    @pending_activate = false
-    return Ok(Unit) if !@vhost.open?
-    return Ok(Unit) if @vhost_active
+    if @vhost_active
+      @pending_activate = false
+      return Ok(Unit)
+    end
 
     q_rx = @queues[0]
     q_tx = @queues[1]
@@ -639,6 +644,11 @@ impl VirtioVsockPci
     tx_desc_p = mem.host_ptr_for_gpa(q_tx.desc_gpa, vsock_desc_bytes(q_tx.size.to_u64)) or return Err("vsock TX desc GPA out of guest RAM")
     tx_avail_p = mem.host_ptr_for_gpa(q_tx.avail_gpa, vsock_avail_bytes(q_tx.size.to_u64)) or return Err("vsock TX avail GPA out of guest RAM")
     tx_used_p = mem.host_ptr_for_gpa(q_tx.used_gpa, vsock_used_bytes(q_tx.size.to_u64)) or return Err("vsock TX used GPA out of guest RAM")
+
+    if !@vhost.open?
+      @pending_activate = false
+      return Ok(Unit)
+    end
 
     _ = try @vhost.set_mem_table!(mem)
     _ = try @vhost.set_features!(@driver_features)
@@ -654,6 +664,7 @@ impl VirtioVsockPci
     )
     _ = try @vhost.set_running!(true)
     @vhost_active = true
+    @pending_activate = false
 
     # Kick both rings once in case guest pre-populated buffers prior to setting DRIVER_OK.
     if @rx_kick_fd >= 0_i32
@@ -828,6 +839,9 @@ impl VirtioVsockPci
         if !was_ok && now_ok
           @pending_activate = true
         end
+        if (@device_status & VSOCK_STATUS_FAILED) != 0_u8 && @vhost_active
+          @pending_deactivate = true
+        end
       end
     elsif offset == 0x16_u64
       @queue_select = (val & 0xFFFF_u64).to_u16
@@ -845,6 +859,9 @@ impl VirtioVsockPci
     elsif offset == 0x1C_u64
       if qvalid
         @queues[qidx].enabled = (val & 0xFFFF_u64) != 0_u64
+        if driver_ok? && !@vhost_active && @queues[0].ready? && @queues[1].ready?
+          @pending_activate = true
+        end
       end
     elsif offset == 0x20_u64
       if qvalid
@@ -914,6 +931,9 @@ impl VirtioVsockPci
       write_common!(offset, size, val)
       return @pending_activate || @pending_deactivate
     elsif offset >= VSOCK_MMIO_NOTIFY_OFF && offset < VSOCK_MMIO_ISR_OFF
+      if driver_ok? && !@vhost_active && @queues[0].ready? && @queues[1].ready?
+        @pending_activate = true
+      end
       qidx = if offset > VSOCK_MMIO_NOTIFY_OFF
         ((offset - VSOCK_MMIO_NOTIFY_OFF) / 4_u64).to_u16
       else
@@ -924,6 +944,7 @@ impl VirtioVsockPci
       elsif qidx == VSOCK_QUEUE_TX && @tx_kick_fd >= 0_i32
         _ = kvm_abi.eventfd_signal(@tx_kick_fd)
       end
+      return @pending_activate
     end
     false
   end

@@ -494,4 +494,75 @@ describe "vhost (VirtioVsockPci)" do
     expect(vs.driver_ok?).to_be_false
     vs.close!
   end
+
+  it "retains pending_activate on premature activation and recovers cleanly with Windows viosock.sys shared MSI-X vector 0" do
+    mem_res = memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false)
+    expect(mem_res.ok?).to_be_true
+    mem = match mem_res
+      when Ok(m) then m
+      when Err(_) then memory.GuestMemory.new_empty
+    end
+
+    # Use live /dev/vhost-vsock when accessible, falling back to offline stub otherwise.
+    vs = match vhost.VirtioVsockPci.open(48590_u32)
+      when Ok(v) then v
+      when Err(_) then vhost.VirtioVsockPci.create_offline(48590_u32)
+    end
+    live = vs.vhost_open?
+
+    # Negotiate VIRTIO_F_VERSION_1 (bit 32)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x08_u64, 4_u32, 1_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x0C_u64, 4_u32, 1_u64)
+
+    # Windows viosock.inf enforces MessageNumberLimit=1: shared MSI-X vector 0 across Config + RX + TX + Event
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x10_u64, 2_u32, 0_u64)
+    expect(vs.msix_config_vector.to_u64).to_eq(0_u64)
+    expect(vs.mmio_read(vhost.VSOCK_MMIO_COMMON_OFF + 0x10_u64, 2_u32)).to_eq(0_u64)
+
+    # Configure RX queue (0) only — TX queue (1) intentionally NOT ready yet
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x16_u64, 2_u32, 0_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x1A_u64, 2_u32, 0_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x20_u64, 4_u32, 0x10000_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x28_u64, 4_u32, 0x12000_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x30_u64, 4_u32, 0x14000_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x1C_u64, 2_u32, 1_u64)
+
+    # Premature DRIVER_OK before TX queue is ready must return Err AND keep pending_activate == true!
+    st_ok = vhost.VSOCK_STATUS_ACKNOWLEDGE | vhost.VSOCK_STATUS_DRIVER | vhost.VSOCK_STATUS_FEATURES_OK | vhost.VSOCK_STATUS_DRIVER_OK
+    r_premature = vs.mmio_write_with_mem!(vhost.VSOCK_MMIO_COMMON_OFF + 0x14_u64, 1_u32, st_ok.to_u64, mem)
+    expect(r_premature.err?).to_be_true
+    expect(vs.driver_ok?).to_be_true
+    expect(vs.needs_activation?).to_be_true
+    expect(vs.active?).to_be_false
+
+    # Now finish configuring TX queue (1) and Event queue (2) with shared MSI-X vector 0.
+    # Enabling TX while driver_ok? && !active? automatically retries activate!(mem) and succeeds!
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x16_u64, 2_u32, 1_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x1A_u64, 2_u32, 0_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x20_u64, 4_u32, 0x20000_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x28_u64, 4_u32, 0x22000_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x30_u64, 4_u32, 0x24000_u64)
+    r_recover = vs.mmio_write_with_mem!(vhost.VSOCK_MMIO_COMMON_OFF + 0x1C_u64, 2_u32, 1_u64, mem)
+    expect(r_recover.ok?).to_be_true
+    expect(vs.needs_activation?).to_be_false
+    if live
+      expect(vs.active?).to_be_true
+    end
+
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x16_u64, 2_u32, 2_u64)
+    _ = vs.mmio_write!(vhost.VSOCK_MMIO_COMMON_OFF + 0x1A_u64, 2_u32, 0_u64)
+    expect(vs.queue_msix_vector(0_u16).to_u64).to_eq(0_u64)
+    expect(vs.queue_msix_vector(1_u16).to_u64).to_eq(0_u64)
+    expect(vs.queue_msix_vector(2_u16).to_u64).to_eq(0_u64)
+
+    # Reset cleanly deactivates live vhost-vsock
+    r_rst = vs.mmio_write_with_mem!(vhost.VSOCK_MMIO_COMMON_OFF + 0x14_u64, 1_u32, 0_u64, mem)
+    expect(r_rst.ok?).to_be_true
+    expect(vs.active?).to_be_false
+    expect(vs.driver_ok?).to_be_false
+    expect(vs.needs_activation?).to_be_false
+
+    vs.close!
+    mem.close!
+  end
 end
