@@ -2391,7 +2391,7 @@ impl Tpm2Crb
     reg = tpm_reg_offset(off)
 
     if @tis_mode
-      return tis_read(loc, reg)
+      return tis_read(loc, reg, len)
     end
 
     # CRB Data Buffer (0x80..0xFFF)
@@ -2422,7 +2422,7 @@ impl Tpm2Crb
     end
   end
 
-  def tis_read(loc: UInt8, reg: UInt64) -> UInt64
+  def tis_read(loc: UInt8, reg: UInt64, len: UInt32) -> UInt64
     if reg == TIS_ACCESS
       active: UInt32 = if @locality_granted && loc == @active_locality then 0x20_u32 else 0x00_u32 end
       (0x81_u32 | active).to_u64
@@ -2432,11 +2432,24 @@ impl Tpm2Crb
     elsif reg == TIS_DID_VID
       TPM_HYPERION_VID.to_u64
     elsif reg == TIS_DATA_FIFO
-      if @tis_fifo_out_pos < @tis_fifo_out.size
-        @tis_fifo_out[@tis_fifo_out_pos].to_u64
-      else
-        0_u64
+      n = if len == 0_u32 then 1_u64 elsif len > 4_u32 then 4_u64 else len.to_u64 end
+      acc = 0_u64
+      i = 0_u64
+      while i < n
+        b = if @tis_fifo_out_pos < @tis_fifo_out.size
+          v = @tis_fifo_out[@tis_fifo_out_pos]
+          @tis_fifo_out_pos += 1_u64
+          v
+        else
+          0_u8
+        end
+        acc = acc | (b.to_u64 << (i * 8_u64))
+        i += 1_u64
       end
+      if @tis_fifo_out_pos >= @tis_fifo_out.size
+        @tis_sts = @tis_sts & (0x10_u32 ^ 0xFFFF_FFFF_u32)
+      end
+      acc
     else
       0_u64
     end

@@ -222,6 +222,39 @@ describe "Live VirtualMachine Lifecycle, Media Hot-Swap, Reboot Handoff, and War
     expect("\"ok\":true" in control.handle_hyperionctl_json!(mut vm, "{\"id\":\"16\",\"op\":\"vm.inject_input\",\"kind\":\"mouse_button\",\"button\":1,\"pressed\":true}")).to_be_true
     expect("\"ok\":true" in control.handle_hyperionctl_json!(mut vm, "{\"id\":\"17\",\"op\":\"vm.inject_input\",\"kind\":\"mouse_wheel\",\"dx\":0,\"dy\":1}")).to_be_true
 
+    # Phase 2 Debug Mode: numeric & string ID preservation on success AND errors (L6-HYP-01 / L2-CTL-01)
+    r_num_ok = control.handle_hyperionctl_json!(mut vm, "{\"id\":42,\"op\":\"vm.status\"}")
+    expect("\"id\":42,\"ok\":true" in r_num_ok).to_be_true
+    r_num_err = control.handle_hyperionctl_json!(mut vm, "{\"id\":42,\"op\":\"vm.nonexistent\"}")
+    expect("\"id\":42,\"ok\":false" in r_num_err).to_be_true
+    r_str_err = control.handle_hyperionctl_json!(mut vm, "{\"id\":\"req-bad-99\",\"op\":\"vm.nonexistent\"}")
+    expect("\"id\":\"req-bad-99\",\"ok\":false" in r_str_err).to_be_true
+
+    # Phase 2 Debug Mode: vm.debug.set_trace + DEV_KIND_VIRTIO_VSOCK MMIO write tracing (L2-VSOCK-01/02)
+    r_tr_on = control.handle_hyperionctl_json!(mut vm, "{\"id\":101,\"op\":\"vm.debug.set_trace\",\"enabled\":true,\"ttl_sec\":120}")
+    expect("\"id\":101,\"ok\":true" in r_tr_on && "\"enabled\":true" in r_tr_on && "\"ttl_sec\":120" in r_tr_on).to_be_true
+
+    # Exercise DEV_KIND_VIRTIO_VSOCK BAR4 status transitions 0x00 -> 0x01 -> 0x03 -> 0x0B -> 0x0F
+    vs_bar4 = vm.vsock_bar4_gpa
+    expect(vs_bar4 > 0_u64).to_be_true
+    vm.handle_mmio_write!(vs_bar4 + 0x14_u64, 1_u32, 0x00_u64)
+    vm.handle_mmio_write!(vs_bar4 + 0x14_u64, 1_u32, 0x01_u64)
+    vm.handle_mmio_write!(vs_bar4 + 0x14_u64, 1_u32, 0x03_u64)
+    # Negotiate VIRTIO_F_VERSION_1 (bit 32) so FEATURES_OK (0x0B) sticks before DRIVER_OK (0x0F)
+    vm.handle_mmio_write!(vs_bar4 + 0x08_u64, 4_u32, 1_u64)
+    vm.handle_mmio_write!(vs_bar4 + 0x0C_u64, 4_u32, 1_u64)
+    vm.handle_mmio_write!(vs_bar4 + 0x14_u64, 1_u32, 0x0B_u64)
+    vm.handle_mmio_write!(vs_bar4 + 0x14_u64, 1_u32, 0x0F_u64)
+
+    r_devs = control.handle_hyperionctl_json!(mut vm, "{\"id\":102,\"op\":\"vm.debug.devices\"}")
+    expect("\"id\":102,\"ok\":true" in r_devs && "\"name\":\"virtio-vsock\"" in r_devs && "\"writes\":7" in r_devs && "\"last_status\":15" in r_devs).to_be_true
+
+    r_tail = control.handle_hyperionctl_json!(mut vm, "{\"id\":103,\"op\":\"vm.debug.trace_tail\",\"limit\":32}")
+    expect("\"id\":103,\"ok\":true" in r_tail && "\"enabled\":true" in r_tail && "\"entries\":[" in r_tail && "\"device_kind\":\"virtio-vsock\"" in r_tail).to_be_true
+
+    r_tr_off = control.handle_hyperionctl_json!(mut vm, "{\"id\":104,\"op\":\"vm.debug.set_trace\",\"enabled\":false}")
+    expect("\"id\":104,\"ok\":true" in r_tr_off && "\"enabled\":false" in r_tr_off && "\"remaining_sec\":0" in r_tr_off).to_be_true
+
     # Boot tiny synthetic UEFI flash & verify perform_warm_reset! consumes boot_once
     uefi_res = match vm.boot_uefi!(fw_path, "")
       when Ok(u) then u

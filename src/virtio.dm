@@ -1066,6 +1066,7 @@ pub struct PendingBlkIo
   active: Bool
   slot_idx: UInt64
   blk_idx: UInt64
+  gen: UInt64
   req_type: UInt32
   head_idx: UInt16
   status_addr: UInt64
@@ -1081,6 +1082,7 @@ impl PendingBlkIo
       active: false,
       slot_idx: 0_u64,
       blk_idx: 0_u64,
+      gen: 0_u64,
       req_type: 0_u32,
       head_idx: 0_u16,
       status_addr: 0_u64,
@@ -1140,6 +1142,8 @@ pub struct VirtioBlk
   flushes_completed: UInt64
   discards_completed: UInt64
   async_io_in_flight: Bool
+  async_io_gen: UInt64
+  stale_io_dropped: UInt64
 end
 
 impl Drop for VirtioBlk
@@ -1179,7 +1183,9 @@ impl VirtioBlk
       writes_completed: 0_u64,
       flushes_completed: 0_u64,
       discards_completed: 0_u64,
-      async_io_in_flight: false
+      async_io_in_flight: false,
+      async_io_gen: 0_u64,
+      stale_io_dropped: 0_u64
     ))
   end
 
@@ -1353,7 +1359,7 @@ impl VirtioBlk
               if direct_fd >= 0_i32
                 @async_io_in_flight = true
                 deferred = PendingBlkIo.new(
-                  active: true, slot_idx: slot_idx, blk_idx: blk_idx,
+                  active: true, slot_idx: slot_idx, blk_idx: blk_idx, gen: @async_io_gen,
                   req_type: VIRTIO_BLK_T_IN, head_idx: chain.head_idx,
                   status_addr: status_desc.addr, used_len: used_len,
                   data_fd: direct_fd, use_fdatasync: @image.is_hdi?, segs: take segs
@@ -1408,7 +1414,7 @@ impl VirtioBlk
                 if direct_fd >= 0_i32
                   @async_io_in_flight = true
                   deferred = PendingBlkIo.new(
-                    active: true, slot_idx: slot_idx, blk_idx: blk_idx,
+                    active: true, slot_idx: slot_idx, blk_idx: blk_idx, gen: @async_io_gen,
                     req_type: VIRTIO_BLK_T_OUT, head_idx: chain.head_idx,
                     status_addr: status_desc.addr, used_len: 1_u32,
                     data_fd: direct_fd, use_fdatasync: @image.is_hdi?, segs: take segs
@@ -1424,7 +1430,7 @@ impl VirtioBlk
           if flush_fd >= 0_i32
             @async_io_in_flight = true
             deferred = PendingBlkIo.new(
-              active: true, slot_idx: slot_idx, blk_idx: blk_idx,
+              active: true, slot_idx: slot_idx, blk_idx: blk_idx, gen: @async_io_gen,
               req_type: VIRTIO_BLK_T_FLUSH, head_idx: chain.head_idx,
               status_addr: status_desc.addr, used_len: 1_u32,
               data_fd: flush_fd, use_fdatasync: @image.is_hdi?, segs: Array[PendingBlkSeg].new
@@ -1527,9 +1533,14 @@ impl VirtioBlk
   end
 
   # Completes a deferred VirtIO-Blk request after its host syscall finishes outside mtx_box[0].
+  # Drops stale completions cleanly if a guest device reset incremented @async_io_gen mid-flight.
   pub def complete_pending_io!(mem: VirtioMemSpan, io: PendingBlkIo, io_ok: Bool) -> Bool
-    @async_io_in_flight = false
     return false if !io.active || @transport.queues.size == 0_u64
+    if io.gen != @async_io_gen
+      @stale_io_dropped += 1_u64
+      return false
+    end
+    @async_io_in_flight = false
     status = if io_ok then VIRTIO_BLK_S_OK else VIRTIO_BLK_S_IOERR end
     if io_ok
       if io.req_type == VIRTIO_BLK_T_IN
@@ -1577,6 +1588,7 @@ impl VirtioBlk
     if offset < VIRTIO_MMIO_NOTIFY_OFF
       if offset == 0x14_u64 && (val & 0xFF_u64) == 0_u64
         @async_io_in_flight = false
+        @async_io_gen += 1_u64
       end
       @transport.common_write!(offset, size, val)
       (false, PendingBlkIo.empty)
@@ -1616,6 +1628,7 @@ pub struct VirtioNet
   tx_packets: UInt64
   rx_bytes: UInt64
   tx_bytes: UInt64
+  rx_short_ring_drops: UInt64
 end
 
 impl Drop for VirtioNet
@@ -1682,7 +1695,8 @@ impl VirtioNet
       rx_packets: 0_u64,
       tx_packets: 0_u64,
       rx_bytes: 0_u64,
-      tx_bytes: 0_u64
+      tx_bytes: 0_u64,
+      rx_short_ring_drops: 0_u64
     )
   end
 
@@ -1802,18 +1816,28 @@ impl VirtioNet
 
   # Writes a raw Ethernet frame into guest RX virtqueue (`rx_q`), prepending exact 12-byte
   # virtio_net_hdr_v1 and supporting multi-buffer VIRTIO_NET_F_MRG_RXBUF chains.
+  # Rolls back last_avail_idx cleanly if available RX buffers cannot hold the full frame.
   def deliver_rx_raw!(mem: VirtioMemSpan, rx_q: UInt64, frame_ptr: RawPtr, frame_len: UInt64) -> Bool
     return false if rx_q >= @transport.queues.size || frame_len == 0_u64
+    saved_last_avail = @transport.queues[rx_q].last_avail_idx
     first_chain = @transport.queues[rx_q].pop_avail!(mem) or return false
 
     total_len = VIRTIO_NET_HDR_SIZE + frame_len
     mrg_rxbuf = @transport.feature_negotiated?(VIRTIO_NET_F_MRG_RXBUF)
 
+    first_cap = first_chain.writable_len
+    if !mrg_rxbuf
+      if first_cap < total_len
+        @transport.queues[rx_q].last_avail_idx = saved_last_avail
+        @rx_short_ring_drops += 1_u64
+        return false
+      end
+    end
+
     pkt = Array[UInt8].new
     pkt.resize!(total_len)
     kvm_abi.mem_copy(pkt.as_mut_ptr, VIRTIO_NET_HDR_SIZE, frame_ptr, 0_u64, frame_len)
 
-    first_cap = first_chain.writable_len
     if !mrg_rxbuf || first_cap >= total_len
       num_bufs: UInt16 = if mrg_rxbuf then 1_u16 else 0_u16 end
       pkt[10] = (num_bufs & 0xFF_u16).to_u8
@@ -1835,6 +1859,12 @@ impl VirtioNet
       nc = next_opt
       total_cap += nc.writable_len
       chains.push!(take nc)
+    end
+
+    if total_cap < total_len
+      @transport.queues[rx_q].last_avail_idx = saved_last_avail
+      @rx_short_ring_drops += 1_u64
+      return false
     end
 
     num_bufs = chains.size.to_u16
@@ -1928,16 +1958,24 @@ impl VirtioNet
 
   # Delivers a kernel TAP frame that ALREADY begins with a 12-byte virtio_net_hdr_v1 (`IFF_VNET_HDR` + `TUNSETVNETHDRSZ(12)`),
   # preserving offload fields [0..10] while setting exact `num_buffers` at [10..12] and supporting multi-buffer `MRG_RXBUF`.
+  # Rolls back last_avail_idx cleanly if available RX buffers cannot hold the full frame.
   def deliver_rx_vnet_hdr!(mem: VirtioMemSpan, rx_q: UInt64, pkt_ptr: RawPtr, total_len: UInt64) -> Bool
     return false if rx_q >= @transport.queues.size || total_len < VIRTIO_NET_HDR_SIZE
+    saved_last_avail = @transport.queues[rx_q].last_avail_idx
     first_chain = @transport.queues[rx_q].pop_avail!(mem) or return false
 
     mrg_rxbuf = @transport.feature_negotiated?(VIRTIO_NET_F_MRG_RXBUF)
+    first_cap = first_chain.writable_len
+    if !mrg_rxbuf && first_cap < total_len
+      @transport.queues[rx_q].last_avail_idx = saved_last_avail
+      @rx_short_ring_drops += 1_u64
+      return false
+    end
+
     pkt = Array[UInt8].new
     pkt.resize!(total_len)
     kvm_abi.mem_copy(pkt.as_mut_ptr, 0_u64, pkt_ptr, 0_u64, total_len)
 
-    first_cap = first_chain.writable_len
     if !mrg_rxbuf || first_cap >= total_len
       num_bufs: UInt16 = if mrg_rxbuf then 1_u16 else 0_u16 end
       pkt[10] = (num_bufs & 0xFF_u16).to_u8
@@ -1958,6 +1996,12 @@ impl VirtioNet
       nc = next_opt
       total_cap += nc.writable_len
       chains.push!(take nc)
+    end
+
+    if total_cap < total_len
+      @transport.queues[rx_q].last_avail_idx = saved_last_avail
+      @rx_short_ring_drops += 1_u64
+      return false
     end
 
     num_bufs = chains.size.to_u16

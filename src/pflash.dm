@@ -22,6 +22,7 @@ import std.io.fs
 # ============================================================================
 
 pub const PFLASH_DEFAULT_SECTOR_SIZE: UInt64 = 4096_u64
+pub const PFLASH_MAX_BUF_WRITE_BYTES: UInt64 = 256_u64
 
 pub const PFLASH_CMD_READ_ARRAY: UInt8 = 0xFF_u8
 pub const PFLASH_CMD_READ_ID: UInt8 = 0x90_u8
@@ -208,12 +209,15 @@ pub struct PflashCfi01
   mode: UInt8
   status: UInt8
   buf_remaining: UInt64
+  buf_bytes_written: UInt64
+  buf_overflowed: Bool
   buf_dirty_start: UInt64
   buf_dirty_end: UInt64
   dirty_sync: Bool
   erase_count: UInt64
   write_count: UInt64
   flush_count: UInt64
+  oversize_writes: UInt64
 end
 
 impl Drop for PflashCfi01
@@ -263,12 +267,15 @@ impl PflashCfi01
       mode: PFLASH_MODE_READ_ARRAY,
       status: PFLASH_STATUS_READY,
       buf_remaining: 0_u64,
+      buf_bytes_written: 0_u64,
+      buf_overflowed: false,
       buf_dirty_start: 0_u64,
       buf_dirty_end: 0_u64,
       dirty_sync: false,
       erase_count: 0_u64,
       write_count: 0_u64,
-      flush_count: 0_u64
+      flush_count: 0_u64,
+      oversize_writes: 0_u64
     ))
   end
 
@@ -300,12 +307,15 @@ impl PflashCfi01
       mode: PFLASH_MODE_READ_ARRAY,
       status: PFLASH_STATUS_READY,
       buf_remaining: 0_u64,
+      buf_bytes_written: 0_u64,
+      buf_overflowed: false,
       buf_dirty_start: 0_u64,
       buf_dirty_end: 0_u64,
       dirty_sync: false,
       erase_count: 0_u64,
       write_count: 0_u64,
-      flush_count: 0_u64
+      flush_count: 0_u64,
+      oversize_writes: 0_u64
     )
   end
 
@@ -468,8 +478,11 @@ impl PflashCfi01
     if @mode == PFLASH_MODE_SINGLE_WRITE
       if program_bytes!(off, n, val)
         # Write immediately to kernel page cache; fsync batched on READ_ARRAY / CLEAR_STATUS / flush_all!
-        _ = pwrite_range!(off, n, false)
-        @status = PFLASH_STATUS_READY
+        if pwrite_range!(off, n, false)
+          @status = PFLASH_STATUS_READY
+        else
+          @status = PFLASH_STATUS_READY | PFLASH_STATUS_PROG_ERR
+        end
       end
       @mode = PFLASH_MODE_READ_STATUS
       return
@@ -482,14 +495,32 @@ impl PflashCfi01
       @mode = PFLASH_MODE_READ_STATUS
       return
     elsif @mode == PFLASH_MODE_BUF_WRITE_COUNT
-      # Intel CFI: written value N means N + 1 transfers follow
-      @buf_remaining = (val & 0xFF_u64) + 1_u64
+      # Intel CFI: written value N means N + 1 transfers follow; enforce strict 256B buffer cap!
+      if val >= PFLASH_MAX_BUF_WRITE_BYTES
+        @oversize_writes += 1_u64
+        @buf_remaining = 0_u64
+        @buf_bytes_written = 0_u64
+        @buf_overflowed = true
+        @status = PFLASH_STATUS_READY | PFLASH_STATUS_PROG_ERR
+        @mode = PFLASH_MODE_READ_STATUS
+        return
+      end
+      @buf_remaining = val + 1_u64
+      @buf_bytes_written = 0_u64
+      @buf_overflowed = false
       @buf_dirty_start = @data.size
       @buf_dirty_end = 0_u64
       @mode = PFLASH_MODE_BUF_WRITE_DATA
       return
     elsif @mode == PFLASH_MODE_BUF_WRITE_DATA
-      if program_bytes!(off, n, val)
+      if @buf_overflowed || @buf_bytes_written + n > PFLASH_MAX_BUF_WRITE_BYTES
+        if !@buf_overflowed
+          @oversize_writes += 1_u64
+        end
+        @buf_overflowed = true
+        @status = PFLASH_STATUS_READY | PFLASH_STATUS_PROG_ERR
+      elsif program_bytes!(off, n, val)
+        @buf_bytes_written += n
         if off < @buf_dirty_start
           @buf_dirty_start = off
         end
@@ -505,11 +536,16 @@ impl PflashCfi01
       end
       return
     elsif @mode == PFLASH_MODE_BUF_WRITE_CONFIRM
-      if cmd == PFLASH_CMD_CONFIRM
+      if cmd == PFLASH_CMD_CONFIRM && !@buf_overflowed
+        flush_ok = true
         if @buf_dirty_end > @buf_dirty_start && @buf_dirty_end <= @data.size
-          _ = flush_range!(@buf_dirty_start, @buf_dirty_end - @buf_dirty_start)
+          flush_ok = flush_range!(@buf_dirty_start, @buf_dirty_end - @buf_dirty_start)
         end
-        @status = PFLASH_STATUS_READY
+        if flush_ok
+          @status = PFLASH_STATUS_READY
+        else
+          @status = PFLASH_STATUS_READY | PFLASH_STATUS_PROG_ERR
+        end
       else
         @status = PFLASH_STATUS_READY | PFLASH_STATUS_PROG_ERR
       end

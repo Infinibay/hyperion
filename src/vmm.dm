@@ -2221,6 +2221,7 @@ impl VirtualMachine
             _ = @vm.signal_msi(ent.addr_lo, ent.addr_hi, ent.data)
             @virtio_slots[sidx].msix_table.clear_pending!(vector)
             @stats.irqs_injected += 1_u64
+            @debug.record_irq!(@virtio_slots[sidx].name, vector.to_u64)
           end
         end
       else
@@ -2396,9 +2397,30 @@ impl VirtualMachine
       sidx = reg.device_id.to_u64
       if sidx < @virtio_slots.size && @vsock_devices.size > 0_u64
         off = addr - @virtio_slots[sidx].bar4_base
+        @debug.record_mmio_write!(@virtio_slots[sidx].name, off, val)
+        if off == 0x14_u64
+          @debug.record!(@virtio_slots[sidx].name, "status", val, sidx, VSLOT_VSOCK.to_u64)
+        end
         irq_needed = match @vsock_devices[0].mmio_write_with_mem!(off, len, val, @mem)
           when Ok(flag) then flag
-          when Err(_) then false
+          when Err(err_msg)
+            err_code = if err_msg.contains?("not ready")
+              1_u64
+            elsif err_msg.contains?("guest RAM")
+              2_u64
+            elsif err_msg.contains?("mem_table") || err_msg.contains?("MEM_TABLE")
+              3_u64
+            elsif err_msg.contains?("features") || err_msg.contains?("FEATURES")
+              4_u64
+            elsif err_msg.contains?("vring") || err_msg.contains?("VRING")
+              5_u64
+            elsif err_msg.contains?("running") || err_msg.contains?("RUNNING")
+              6_u64
+            else
+              99_u64
+            end
+            @debug.record_device_error!(@virtio_slots[sidx].name, "activate_err", off, val, err_code)
+            false
         end
         sync_vsock_ioeventfds!
         if irq_needed
@@ -2944,6 +2966,7 @@ impl VirtualMachine
   end
 
   pub def poll_background_io! -> UInt64
+    _ = @debug.poll_trace_expiry!
     span = virtio_mem_span
     new_frame_seq = 0_u64
 

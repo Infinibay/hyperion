@@ -11,6 +11,7 @@ import std.data.json
 import std.io.path as fspath
 import std.os.sys
 import kvm_abi
+import debug_trace
 import vmm
 import net_firewall
 import net_pipeline
@@ -101,17 +102,20 @@ pub enum HyperionCtlCommand =
   NetFirewallSetPolicy(Bool, Bool) |
   NetQuotaUpdate(UInt64, UInt64, UInt64, Bool, Bool) |
   NetRateLimitUpdate(UInt64, UInt64, UInt64, UInt64, UInt64) |
+  VmDebugSetTrace(Bool, UInt64) |
   VmDebugTraceTail(UInt64) |
   VmDebugDevices |
   VmDebugResetSnapshot
 
 pub struct HyperionCtlRequest
   id: String
+  id_numeric: Bool
   cmd: HyperionCtlCommand
 end
 
 pub struct HyperionCtlResponse
   id: String
+  id_numeric: Bool
   ok: Bool
   protocol: String
   payload_json: String
@@ -121,9 +125,10 @@ pub struct HyperionCtlResponse
 end
 
 impl HyperionCtlResponse
-  pub def success(id: StrView, payload_json: StrView, emit_event: StrView = "", emit_event_data: StrView = "{}") -> HyperionCtlResponse
+  pub def success(id: StrView, payload_json: StrView, emit_event: StrView = "", emit_event_data: StrView = "{}", id_numeric: Bool = false) -> HyperionCtlResponse
     HyperionCtlResponse.new(
       id: id.to_string,
+      id_numeric: id_numeric,
       ok: true,
       protocol: HYPERIONCTL_PROTOCOL.to_string,
       payload_json: payload_json.to_string,
@@ -133,9 +138,10 @@ impl HyperionCtlResponse
     )
   end
 
-  pub def failure(id: StrView, msg: StrView) -> HyperionCtlResponse
+  pub def failure(id: StrView, msg: StrView, id_numeric: Bool = false) -> HyperionCtlResponse
     HyperionCtlResponse.new(
       id: id.to_string,
+      id_numeric: id_numeric,
       ok: false,
       protocol: HYPERIONCTL_PROTOCOL.to_string,
       payload_json: "{}".to_string,
@@ -148,7 +154,11 @@ impl HyperionCtlResponse
   pub def to_json -> String
     jb = json.JsonBuilder.object
     jb.kv_str!("protocol", @protocol)
-    jb.kv_str!("id", @id)
+    if @id_numeric
+      jb.kv_raw!("id", @id)
+    else
+      jb.kv_str!("id", @id)
+    end
     jb.kv_bool!("ok", @ok)
     if @ok
       jb.kv_raw!("result", @payload_json)
@@ -157,6 +167,21 @@ impl HyperionCtlResponse
     end
     jb.finish_object!
   end
+end
+
+pub def extract_request_id(raw: StrView) -> (String, Bool)
+  if !json.valid?(raw)
+    return ("0".to_string, false)
+  end
+  match json.get_str(raw, "id")
+    when Some(s) then return (s, false)
+    when None then nil
+  end
+  match json.get_i64(raw, "id")
+    when Some(n) then return ("#{n}", true)
+    when None then nil
+  end
+  ("0".to_string, false)
 end
 
 pub def format_ctl_event(event_name: StrView, data_json: StrView = "{}") -> String
@@ -179,7 +204,7 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
   if !json.valid?(raw)
     return Err("invalid HyperionCtl JSON frame")
   end
-  req_id = json.get_str(raw, "id") ?? "0".to_string
+  (req_id, req_id_num) = extract_request_id(raw)
   op = "".to_string
   match json.get_str(raw, "op")
     when Some(s) then op = s
@@ -333,6 +358,19 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
     max_syn = (json.get_i64(raw, "max_syn_pps") ?? 0).to_u64
     max_bum = (json.get_i64(raw, "max_bum_pps") ?? 0).to_u64
     HyperionCtlCommand::NetRateLimitUpdate(tx_bps, rx_bps, max_pps, max_syn, max_bum)
+  elsif op == "vm.debug.set_trace"
+    en = match json.get_bool(raw, "enabled")
+      when Some(b) then b
+      when None
+        return Err("vm.debug.set_trace requires boolean 'enabled' field")
+    end
+    ttl_sec = match json.get_i64(raw, "ttl_sec")
+      when Some(t)
+        if t <= 0 then 0_u64 else t.to_u64 end
+      when None
+        debug_trace.DEBUG_TRACE_TTL_DEFAULT_SEC
+    end
+    HyperionCtlCommand::VmDebugSetTrace(en, ttl_sec)
   elsif op == "vm.debug.trace_tail"
     lim = (json.get_i64(raw, "limit") ?? 64).to_u64
     HyperionCtlCommand::VmDebugTraceTail(lim)
@@ -344,11 +382,11 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
     return Err("unknown HyperionCtl op '#{op}'")
   end
 
-  Ok(HyperionCtlRequest.new(id: req_id, cmd: cmd))
+  Ok(HyperionCtlRequest.new(id: req_id, id_numeric: req_id_num, cmd: cmd))
 end
 
 pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlRequest) -> HyperionCtlResponse
-  match req.cmd
+  mut resp = match req.cmd
     when HyperionCtlCommand::VmStatus
       jb = json.JsonBuilder.object
       jb.kv_str!("vm_id", vm.config.vm_id)
@@ -673,7 +711,7 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
 
     when HyperionCtlCommand::VmSnapshot(snap_id, out_path)
       if vm.state != VmRunState::Paused || !vm.vcpus_drained
-        return HyperionCtlResponse.failure(req.id, "vm.snapshot requires VM to be paused and all vCPUs drained (call vm.pause first)")
+        return HyperionCtlResponse.failure(req.id, "vm.snapshot requires VM to be paused and all vCPUs drained (call vm.pause first)", req.id_numeric)
       end
       match vm.capture_live_snapshot!(snap_id, out_path)
         when Ok(payload)
@@ -684,7 +722,7 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
 
     when HyperionCtlCommand::VmRestore(snap_path)
       if vm.state != VmRunState::Paused || !vm.vcpus_drained
-        return HyperionCtlResponse.failure(req.id, "vm.restore requires VM to be paused and all vCPUs drained (call vm.pause first)")
+        return HyperionCtlResponse.failure(req.id, "vm.restore requires VM to be paused and all vCPUs drained (call vm.pause first)", req.id_numeric)
       end
       match vm.restore_live_snapshot!(snap_path)
         when Ok(payload)
@@ -727,7 +765,7 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       elsif p.kind == "mouse_wheel"
         vm.inject_mouse_wheel!(p.dx, p.dy)
       else
-        return HyperionCtlResponse.failure(req.id, "unsupported input kind '#{p.kind}'")
+        return HyperionCtlResponse.failure(req.id, "unsupported input kind '#{p.kind}'", req.id_numeric)
       end
       jb = json.JsonBuilder.object
       jb.kv_str!("kind", p.kind)
@@ -736,13 +774,13 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
 
     when HyperionCtlCommand::NetFirewallStats
       if vm.net_devices.size == 0_u64
-        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices", req.id_numeric)
       end
       HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json)
 
     when HyperionCtlCommand::NetFirewallAuditTail(limit)
       if vm.net_devices.size == 0_u64
-        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices", req.id_numeric)
       end
       entries = vm.net_devices[0].pipeline.firewall.audit_tail_json(limit)
       arr = json.JsonArrayBuilder.new
@@ -758,7 +796,7 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
 
     when HyperionCtlCommand::NetFirewallSetPolicy(def_deny, block_quic)
       if vm.net_devices.size == 0_u64
-        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices", req.id_numeric)
       end
       pol = if def_deny then net_firewall.DefaultPolicy::DefaultDeny else net_firewall.DefaultPolicy::DefaultAllow end
       vm.net_devices[0].pipeline.hot_reload_rules!(vm.net_devices[0].pipeline.firewall.rules, pol)
@@ -767,17 +805,20 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
 
     when HyperionCtlCommand::NetQuotaUpdate(tx_lim, rx_lim, tot_lim, alert_only, reset_usage)
       if vm.net_devices.size == 0_u64
-        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices", req.id_numeric)
       end
       vm.net_devices[0].pipeline.update_quota!(tx_lim, rx_lim, tot_lim, alert_only, reset_usage)
       HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json, "NET_QUOTA_UPDATED", "{}")
 
     when HyperionCtlCommand::NetRateLimitUpdate(tx_bps, rx_bps, max_pps, max_syn, max_bum)
       if vm.net_devices.size == 0_u64
-        return HyperionCtlResponse.failure(req.id, "VM has no network devices")
+        return HyperionCtlResponse.failure(req.id, "VM has no network devices", req.id_numeric)
       end
       vm.net_devices[0].pipeline.update_rate_limits!(tx_bps, rx_bps, max_pps, max_syn, max_bum, kvm_abi.clock_monotonic_ns)
       HyperionCtlResponse.success(req.id, vm.net_devices[0].pipeline.stats_json, "NET_QOS_UPDATED", "{}")
+
+    when HyperionCtlCommand::VmDebugSetTrace(enabled, ttl_sec)
+      HyperionCtlResponse.success(req.id, vm.debug.set_trace!(enabled, ttl_sec))
 
     when HyperionCtlCommand::VmDebugTraceTail(limit)
       HyperionCtlResponse.success(req.id, vm.debug.trace_tail_json(limit))
@@ -788,6 +829,8 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
     when HyperionCtlCommand::VmDebugResetSnapshot
       HyperionCtlResponse.success(req.id, vm.debug.reset_snapshot_json)
   end
+  resp.id_numeric = req.id_numeric
+  resp
 end
 
 pub def handle_hyperionctl_json!(mut vm: vmm.VirtualMachine, raw_json: StrView) -> String
@@ -796,7 +839,8 @@ pub def handle_hyperionctl_json!(mut vm: vmm.VirtualMachine, raw_json: StrView) 
       resp = dispatch_hyperionctl!(mut vm, req)
       resp.to_json
     when Err(msg)
-      HyperionCtlResponse.failure("0", msg).to_json
+      (err_id, err_id_num) = extract_request_id(raw_json)
+      HyperionCtlResponse.failure(err_id, msg, err_id_num).to_json
   end
 end
 
@@ -972,7 +1016,8 @@ impl HyperionCtlServer
               end
               resp.to_json
             when Err(msg)
-              HyperionCtlResponse.failure("0", msg).to_json
+              (err_id, err_id_num) = extract_request_id(line)
+              HyperionCtlResponse.failure(err_id, msg, err_id_num).to_json
           end
           wire = "#{resp_str}\n"
           wrc = kvm_abi.fd_write_all(cfd, wire.as_bytes)

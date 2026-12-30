@@ -130,6 +130,32 @@ describe "control (HyperionCtl 1.0 & VmSpec Schema v1)" do
       expect(control.parse_hyperionctl_request("{\"id\":\"x\",\"op\":\"qmp_capabilities\"}")).to_be_err
       expect(control.parse_hyperionctl_request("{\"id\":\"x\",\"op\":\"vm.unknown\"}")).to_be_err
       expect(control.parse_hyperionctl_request("{\"id\":\"x\",\"op\":\"\"}")).to_be_err
+
+      # Phase 2: vm.debug.set_trace + numeric & string ID preservation (L6-HYP-01 / L2-CTL-01)
+      (s_id, s_num) = control.extract_request_id("{\"id\":\"req-99\",\"op\":\"vm.unknown\"}")
+      expect(s_id).to_eq("req-99")
+      expect(s_num).to_be_false
+
+      (n_id, n_num) = control.extract_request_id("{\"id\":42,\"op\":\"vm.unknown\"}")
+      expect(n_id).to_eq("42")
+      expect(n_num).to_be_true
+
+      (bad_id, bad_num) = control.extract_request_id("not json")
+      expect(bad_id).to_eq("0")
+      expect(bad_num).to_be_false
+
+      req_num = ok!(control.parse_hyperionctl_request("{\"id\":42,\"op\":\"vm.debug.set_trace\",\"enabled\":true,\"ttl_sec\":300}"))
+      expect(req_num.id).to_eq("42")
+      expect(req_num.id_numeric).to_be_true
+      expect(control.parse_hyperionctl_request("{\"id\":7,\"op\":\"vm.debug.set_trace\"}")).to_be_err
+
+      rsp_num_ok = control.HyperionCtlResponse.success("42", "{\"enabled\":true}", "", "{}", true)
+      expect(rsp_num_ok.to_json).to_contain("\"id\":42,")
+      rsp_num_err = control.HyperionCtlResponse.failure("42", "unknown op", true)
+      expect(rsp_num_err.to_json).to_contain("\"id\":42,")
+      expect(rsp_num_err.to_json).to_contain("\"ok\":false")
+      rsp_str_err = control.HyperionCtlResponse.failure("req-99", "unknown op", false)
+      expect(rsp_str_err.to_json).to_contain("\"id\":\"req-99\",")
     end
   end
 

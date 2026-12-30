@@ -15,6 +15,7 @@ module HyperionMain
 import std.os
 import std.os.sys
 import std.io.fs
+import std.data.json as json
 import std.sync.mutex
 import std.sync.atomic
 import std.sync.reactor as reactor
@@ -24,6 +25,7 @@ import kvm
 import pci
 import acpi
 import devices
+import pflash
 import tpm
 import virtio
 import ahci
@@ -45,6 +47,7 @@ def print_usage
   puts("  hyperion restore --spec <spec.json> --snapshot <file.hsnp> [--ctl-sock <unix.sock>] [--pidfile <file.pid>] [--daemonize] [--serial-stdout] [--sandbox]")
   puts("  hyperion probe")
   puts("  hyperion self-test")
+  puts("  hyperion --self-test-diag <blk|net|tpm|pflash|all>")
   puts("  hyperion img <create|info|check|resize|snapshot|rebase|compact|convert> <path> [raw|qcow2] [size_mib] [extra]")
   puts("  hyperion serve-ctl <socket_path>")
   puts("  hyperion run-linux <bzImage> [cmdline] [initrd]")
@@ -1577,6 +1580,350 @@ def cmd_run_spec(argv: Array[String]) -> Int32
 end
 
 # ============================================================================
+# `--self-test-diag <blk|net|tpm|pflash|all>` — Non-KVM Binary Conformance Suite
+# ============================================================================
+
+def run_diag_blk -> Bool
+  tmp_path = "/tmp/hyperion_diag_blk_#{kvm_abi.getpid}.raw"
+  init_buf = Array[UInt8].new
+  init_buf.resize!(8192_u64)
+  match fs.write_bytes(tmp_path, init_buf.as_bytes)
+    when Ok(_) then nil
+    when Err(_) then return false
+  end
+
+  mem = match memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false)
+    when Ok(m) then m
+    when Err(_)
+      _ = fs.remove_file(tmp_path)
+      return false
+  end
+  blk = match virtio.VirtioBlk.open(tmp_path, false, "hyperion-diag-blk")
+    when Ok(b) then b
+    when Err(_)
+      _ = fs.remove_file(tmp_path)
+      return false
+  end
+  span = match mem.slot_at(0_u64)
+    when Some(s) then virtio.VirtioMemSpan.from_raw(s.host_ptr, s.gpa, s.size)
+    when None
+      blk.close!
+      _ = fs.remove_file(tmp_path)
+      return false
+  end
+
+  desc_gpa = 0x10000_u64
+  avail_gpa = 0x12000_u64
+  used_gpa = 0x14000_u64
+  req_hdr_gpa = 0x20000_u64
+  data_gpa = 0x21000_u64
+  status_gpa = 0x23000_u64
+
+  # 1. Deferred WRITE + mid-flight VirtIO device reset guard (`async_io_gen`)
+  blk.transport.configure_queue!(0_u16, 16_u16, desc_gpa, avail_gpa, used_gpa)
+  _ = mem.write_u32!(req_hdr_gpa + 0_u64, VIRTIO_BLK_T_OUT)
+  _ = mem.write_u32!(req_hdr_gpa + 4_u64, 0_u32)
+  _ = mem.write_u64!(req_hdr_gpa + 8_u64, 1_u64)
+  _ = mem.write_u8!(status_gpa, 0xFF_u8)
+
+  _ = mem.write_u64!(desc_gpa + 0_u64, req_hdr_gpa)
+  _ = mem.write_u32!(desc_gpa + 8_u64, 16_u32)
+  _ = mem.write_u16!(desc_gpa + 12_u64, VIRTQ_DESC_F_NEXT)
+  _ = mem.write_u16!(desc_gpa + 14_u64, 1_u16)
+
+  _ = mem.write_u64!(desc_gpa + 16_u64, data_gpa)
+  _ = mem.write_u32!(desc_gpa + 24_u64, 512_u32)
+  _ = mem.write_u16!(desc_gpa + 28_u64, VIRTQ_DESC_F_NEXT)
+  _ = mem.write_u16!(desc_gpa + 30_u64, 2_u16)
+
+  _ = mem.write_u64!(desc_gpa + 32_u64, status_gpa)
+  _ = mem.write_u32!(desc_gpa + 40_u64, 1_u32)
+  _ = mem.write_u16!(desc_gpa + 44_u64, VIRTQ_DESC_F_WRITE)
+  _ = mem.write_u16!(desc_gpa + 46_u64, 0_u16)
+
+  _ = mem.write_u16!(avail_gpa + 4_u64, 0_u16)
+  _ = mem.write_u16!(avail_gpa + 2_u64, 1_u16)
+  _ = mem.write_u16!(used_gpa + 2_u64, 0_u16)
+
+  (_, pending_w) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+  if !pending_w.active
+    blk.close!
+    _ = fs.remove_file(tmp_path)
+    return false
+  end
+
+  # Trigger VirtIO device reset while deferred write is still in flight
+  (_, _) = blk.mmio_write_defer_io!(0x14_u64, 1_u32, 0_u64, span, 0_u64, 0_u64, true)
+  stale_completed = blk.complete_pending_io!(span, pending_w, true)
+  st_after_reset = match mem.read_u8(status_gpa)
+    when Ok(v) then v
+    when Err(_) then 0_u8
+  end
+  used_after_reset = match mem.read_u16(used_gpa + 2_u64)
+    when Ok(v) then v
+    when Err(_) then 99_u16
+  end
+  if stale_completed || st_after_reset != 0xFF_u8 || used_after_reset != 0_u16 || blk.stale_io_dropped != 1_u64
+    blk.close!
+    _ = fs.remove_file(tmp_path)
+    return false
+  end
+
+  # 2. FLUSH error propagation & durability guard
+  blk.transport.configure_queue!(0_u16, 16_u16, desc_gpa, avail_gpa, used_gpa)
+  _ = mem.write_u32!(req_hdr_gpa + 0_u64, VIRTIO_BLK_T_FLUSH)
+  _ = mem.write_u32!(req_hdr_gpa + 4_u64, 0_u32)
+  _ = mem.write_u64!(req_hdr_gpa + 8_u64, 0_u64)
+  _ = mem.write_u8!(status_gpa, 0xFF_u8)
+
+  _ = mem.write_u64!(desc_gpa + 0_u64, req_hdr_gpa)
+  _ = mem.write_u32!(desc_gpa + 8_u64, 16_u32)
+  _ = mem.write_u16!(desc_gpa + 12_u64, VIRTQ_DESC_F_NEXT)
+  _ = mem.write_u16!(desc_gpa + 14_u64, 1_u16)
+
+  _ = mem.write_u64!(desc_gpa + 16_u64, status_gpa)
+  _ = mem.write_u32!(desc_gpa + 24_u64, 1_u32)
+  _ = mem.write_u16!(desc_gpa + 28_u64, VIRTQ_DESC_F_WRITE)
+  _ = mem.write_u16!(desc_gpa + 30_u64, 0_u16)
+
+  _ = mem.write_u16!(avail_gpa + 4_u64, 0_u16)
+  _ = mem.write_u16!(avail_gpa + 2_u64, 1_u16)
+
+  (_, pending_f_err) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+  if !pending_f_err.active
+    blk.close!
+    _ = fs.remove_file(tmp_path)
+    return false
+  end
+  _ = blk.complete_pending_io!(span, pending_f_err, false)
+  st_f_err = match mem.read_u8(status_gpa)
+    when Ok(v) then v
+    when Err(_) then 0_u8
+  end
+  if st_f_err != VIRTIO_BLK_S_IOERR || blk.flushes_completed != 0_u64
+    blk.close!
+    _ = fs.remove_file(tmp_path)
+    return false
+  end
+
+  # Second FLUSH completes cleanly with fdatasync/fsync
+  _ = mem.write_u8!(status_gpa, 0xFF_u8)
+  _ = mem.write_u16!(avail_gpa + 6_u64, 0_u16)
+  _ = mem.write_u16!(avail_gpa + 2_u64, 2_u16)
+  (_, pending_f_ok) = blk.process_queue_defer_io!(span, 0_u64, 0_u64, true)
+  ok_flush = pending_f_ok.active && virtio.execute_pending_blk_io_unlocked(pending_f_ok)
+  _ = blk.complete_pending_io!(span, pending_f_ok, ok_flush)
+  st_f_ok = match mem.read_u8(status_gpa)
+    when Ok(v) then v
+    when Err(_) then 0xFF_u8
+  end
+  flushes_ok = ok_flush && st_f_ok == VIRTIO_BLK_S_OK && blk.flushes_completed == 1_u64
+
+  blk.close!
+  _ = fs.remove_file(tmp_path)
+  flushes_ok
+end
+
+def run_diag_net -> Bool
+  mem = match memory.GuestMemory.allocate_ram(2_u64 * 1048576_u64, false)
+    when Ok(m) then m
+    when Err(_) then return false
+  end
+  span = match mem.slot_at(0_u64)
+    when Some(s) then virtio.VirtioMemSpan.from_raw(s.host_ptr, s.gpa, s.size)
+    when None then return false
+  end
+
+  mac = [0x52_u8, 0x54_u8, 0x00_u8, 0x48_u8, 0x59_u8, 0x99_u8]
+  mut net = virtio.VirtioNet.create_disconnected(mac, 1_u16, true)
+  net.transport.driver_features = virtio.VIRTIO_NET_F_MAC | virtio.VIRTIO_NET_F_STATUS | virtio.VIRTIO_NET_F_MRG_RXBUF | virtio.VIRTIO_F_VERSION_1
+
+  desc_gpa = 0x10000_u64
+  avail_gpa = 0x12000_u64
+  used_gpa = 0x14000_u64
+  buf0_gpa = 0x20000_u64
+  buf1_gpa = 0x21000_u64
+  net.transport.configure_queue!(0_u16, 16_u16, desc_gpa, avail_gpa, used_gpa)
+
+  # Post only ONE small 32-byte writable RX buffer (too short for 12B vnet hdr + 128B frame = 140B)
+  _ = mem.write_u64!(desc_gpa + 0_u64, buf0_gpa)
+  _ = mem.write_u32!(desc_gpa + 8_u64, 32_u32)
+  _ = mem.write_u16!(desc_gpa + 12_u64, VIRTQ_DESC_F_WRITE)
+  _ = mem.write_u16!(desc_gpa + 14_u64, 0_u16)
+  _ = mem.write_u16!(avail_gpa + 4_u64, 0_u16)
+  _ = mem.write_u16!(avail_gpa + 2_u64, 1_u16)
+  _ = mem.write_u16!(used_gpa + 2_u64, 0_u16)
+
+  frame = Array[UInt8].new
+  frame.resize!(128_u64)
+  fi = 0_u64
+  while fi < 128_u64
+    frame[fi] = ((fi + 0x41_u64) & 0xFF_u64).to_u8
+    fi += 1_u64
+  end
+
+  # Short ring MUST reject without writing truncated frame or advancing used/avail indices!
+  short_injected = net.inject_rx_frame!(span, frame, 0_u16)
+  used_short = match mem.read_u16(used_gpa + 2_u64)
+    when Ok(v) then v
+    when Err(_) then 99_u16
+  end
+  if short_injected || used_short != 0_u16 || net.transport.queues[0].last_avail_idx != 0_u16 || net.rx_packets != 0_u64 || net.rx_short_ring_drops != 1_u64
+    return false
+  end
+
+  # Now post a 2nd 128-byte writable RX buffer (total capacity = 160B >= 140B) -> must merge cleanly across 2 buffers!
+  _ = mem.write_u64!(desc_gpa + 16_u64, buf1_gpa)
+  _ = mem.write_u32!(desc_gpa + 24_u64, 128_u32)
+  _ = mem.write_u16!(desc_gpa + 28_u64, VIRTQ_DESC_F_WRITE)
+  _ = mem.write_u16!(desc_gpa + 30_u64, 0_u16)
+  _ = mem.write_u16!(avail_gpa + 6_u64, 1_u16)
+  _ = mem.write_u16!(avail_gpa + 2_u64, 2_u16)
+
+  ok_injected = net.inject_rx_frame!(span, frame, 0_u16)
+  used_ok = match mem.read_u16(used_gpa + 2_u64)
+    when Ok(v) then v
+    when Err(_) then 0_u16
+  end
+  num_bufs = match mem.read_u16(buf0_gpa + 10_u64)
+    when Ok(v) then v
+    when Err(_) then 0_u16
+  end
+  ok_injected && used_ok == 2_u16 && num_bufs == 2_u16 && net.rx_packets == 1_u64
+end
+
+def run_diag_tpm -> Bool
+  mut tis = tpm.Tpm2Crb.create(TPM_BASE_GPA, true)
+  # Claim locality 0
+  tis.mmio_write!(TPM_BASE_GPA + tpm.TIS_ACCESS, 1_u32, 0x02_u64)
+  if (tis.mmio_read(TPM_BASE_GPA + tpm.TIS_ACCESS, 1_u32) & 0x20_u64) == 0_u64
+    return false
+  end
+
+  # commandReady -> stream 12-byte TPM2_Startup(CLEAR) via TIS_DATA_FIFO -> tpmGo
+  tis.mmio_write!(TPM_BASE_GPA + tpm.TIS_STS, 1_u32, 0x40_u64)
+  cmd = [
+    0x80_u8, 0x01_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x0C_u8,
+    0x00_u8, 0x00_u8, 0x01_u8, 0x44_u8,
+    0x00_u8, 0x00_u8
+  ]
+  ci = 0_u64
+  while ci < cmd.size
+    tis.mmio_write!(TPM_BASE_GPA + tpm.TIS_DATA_FIFO, 1_u32, cmd[ci].to_u64)
+    ci += 1_u64
+  end
+  tis.mmio_write!(TPM_BASE_GPA + tpm.TIS_STS, 1_u32, 0x20_u64)
+
+  # dataAvail (0x10) must be set before reading FIFO
+  if (tis.mmio_read(TPM_BASE_GPA + tpm.TIS_STS, 4_u32) & 0x10_u64) == 0_u64
+    return false
+  end
+
+  # Read all 10 response bytes strictly via MMIO TIS_DATA_FIFO reads (must advance FIFO position!)
+  rsp = Array[UInt8].new
+  ri = 0_u64
+  while ri < 10_u64
+    b = (tis.mmio_read(TPM_BASE_GPA + tpm.TIS_DATA_FIFO, 1_u32) & 0xFF_u64).to_u8
+    rsp.push!(b)
+    ri += 1_u64
+  end
+
+  # Verify exact TPM2_Startup response header (tag=0x8001, size=0x0000000A, rc=0x00000000)
+  hdr_ok = rsp.size == 10_u64 &&
+           rsp[0] == 0x80_u8 && rsp[1] == 0x01_u8 &&
+           rsp[2] == 0x00_u8 && rsp[3] == 0x00_u8 && rsp[4] == 0x00_u8 && rsp[5] == 0x0A_u8 &&
+           rsp[6] == 0x00_u8 && rsp[7] == 0x00_u8 && rsp[8] == 0x00_u8 && rsp[9] == 0x00_u8
+  # dataAvail must clear once FIFO is drained
+  drained_ok = (tis.mmio_read(TPM_BASE_GPA + tpm.TIS_STS, 4_u32) & 0x10_u64) == 0_u64
+  hdr_ok && drained_ok
+end
+
+def run_diag_pflash -> Bool
+  base = 0xFFC0_0000_u64
+  init_buf = Array[UInt8].new
+  init_buf.resize!(8192_u64)
+  i = 0_u64
+  while i < 8192_u64
+    init_buf[i] = 0xFF_u8
+    i += 1_u64
+  end
+  mut pf = pflash.PflashCfi01.from_bytes(base, init_buf, false)
+
+  # 1. Valid 256-byte buffered write (64 x 4-byte transfers, count-1 = 63)
+  pf.mmio_write!(base, 1_u32, pflash.PFLASH_CMD_BUF_WRITE.to_u64)
+  pf.mmio_write!(base, 1_u32, 63_u64)
+  w = 0_u64
+  while w < 64_u64
+    pf.mmio_write!(base + w * 4_u64, 4_u32, 0xA5A5_0000_u64 | w)
+    w += 1_u64
+  end
+  pf.mmio_write!(base, 1_u32, pflash.PFLASH_CMD_CONFIRM.to_u64)
+  if pf.status_reg != pflash.PFLASH_STATUS_READY
+    return false
+  end
+  pf.mmio_write!(base, 1_u32, pflash.PFLASH_CMD_READ_ARRAY.to_u64)
+  if pf.mmio_read!(base, 4_u32) != 0xA5A5_0000_u64 ||
+     pf.mmio_read!(base + 252_u64, 4_u32) != 0xA5A5_003F_u64 ||
+     pf.mmio_read!(base + 256_u64, 1_u32) != 0xFF_u64
+    return false
+  end
+
+  # 2. Oversize count (>= 256 transfers) MUST fail with PFLASH_STATUS_PROG_ERR
+  pf.mmio_write!(base, 1_u32, pflash.PFLASH_CMD_BUF_WRITE.to_u64)
+  pf.mmio_write!(base, 4_u32, 256_u64)
+  if (pf.status_reg & pflash.PFLASH_STATUS_PROG_ERR) == 0_u8
+    return false
+  end
+
+  # 3. Oversize total byte count (65 x 4B = 260B > 256B) MUST set PROG_ERR and NOT clobber byte 256..259
+  pf.mmio_write!(base, 1_u32, pflash.PFLASH_CMD_CLEAR_STATUS.to_u64)
+  pf.mmio_write!(base + 0x200_u64, 1_u32, pflash.PFLASH_CMD_BUF_WRITE.to_u64)
+  pf.mmio_write!(base + 0x200_u64, 1_u32, 64_u64)
+  w2 = 0_u64
+  while w2 < 65_u64
+    pf.mmio_write!(base + 0x200_u64 + w2 * 4_u64, 4_u32, 0x1122_3344_u64)
+    w2 += 1_u64
+  end
+  pf.mmio_write!(base + 0x200_u64, 1_u32, pflash.PFLASH_CMD_CONFIRM.to_u64)
+  err_set = (pf.status_reg & pflash.PFLASH_STATUS_PROG_ERR) != 0_u8
+  pf.mmio_write!(base, 1_u32, pflash.PFLASH_CMD_READ_ARRAY.to_u64)
+  tail_untouched = pf.mmio_read!(base + 0x300_u64, 4_u32) == 0xFFFF_FFFF_u64
+  err_set && tail_untouched && pf.oversize_writes == 2_u64
+end
+
+def cmd_self_test_diag(subsys: StrView) -> Int32
+  valid = subsys == "blk" || subsys == "net" || subsys == "tpm" || subsys == "pflash" || subsys == "all"
+  if !valid
+    jb = json.JsonBuilder.object
+    jb.kv_bool!("ok", false)
+    jb.kv_str!("subsys", subsys)
+    jb.kv_bool!("blk_ok", false)
+    jb.kv_bool!("net_ok", false)
+    jb.kv_bool!("tpm_ok", false)
+    jb.kv_bool!("pflash_ok", false)
+    puts(jb.finish_object!)
+    return 1_i32
+  end
+
+  blk_ok = if subsys == "all" || subsys == "blk" then run_diag_blk else true end
+  net_ok = if subsys == "all" || subsys == "net" then run_diag_net else true end
+  tpm_ok = if subsys == "all" || subsys == "tpm" then run_diag_tpm else true end
+  pflash_ok = if subsys == "all" || subsys == "pflash" then run_diag_pflash else true end
+  all_ok = blk_ok && net_ok && tpm_ok && pflash_ok
+
+  jb = json.JsonBuilder.object
+  jb.kv_bool!("ok", all_ok)
+  jb.kv_str!("subsys", subsys)
+  jb.kv_bool!("blk_ok", blk_ok)
+  jb.kv_bool!("net_ok", net_ok)
+  jb.kv_bool!("tpm_ok", tpm_ok)
+  jb.kv_bool!("pflash_ok", pflash_ok)
+  puts(jb.finish_object!)
+  if all_ok then 0_i32 else 1_i32 end
+end
+
+# ============================================================================
 # CLI Entry Point
 # ============================================================================
 
@@ -1587,7 +1934,13 @@ def main -> Int32
     return 0_i32
   end
   sub = argv[1]
-  if sub == "run"
+  if sub == "--self-test-diag" || sub == "self-test-diag"
+    target = if argv.size >= 3_u64 then argv[2].to_string else "all".to_string end
+    return cmd_self_test_diag(target)
+  elsif sub.starts_with?("--self-test-diag=")
+    target = sub.slice(17, sub.size.to_int).to_string
+    return cmd_self_test_diag(target)
+  elsif sub == "run"
     cmd_run_spec(argv)
   elsif sub == "restore"
     match parse_run_cli_opts(argv)

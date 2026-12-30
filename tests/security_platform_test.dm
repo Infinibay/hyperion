@@ -563,6 +563,11 @@ end
 
 def test_debug_trace_subsystems_and_main!
   # debug_trace.dm
+  test.eq!(dbg.clamp_trace_ttl_sec(0_u64), 60_u64)
+  test.eq!(dbg.clamp_trace_ttl_sec(59_u64), 60_u64)
+  test.eq!(dbg.clamp_trace_ttl_sec(1800_u64), 1800_u64)
+  test.eq!(dbg.clamp_trace_ttl_sec(99999_u64), 7200_u64)
+
   mut tr = dbg.DebugTracer.create
   tr.record!("pci", "cfg_read", 0_u64, 0_u64, 0x1234_u64)
   tr.record_mmio_read!("nvme", 0x08_u64, 0x0002_0000_u64)
@@ -573,7 +578,50 @@ def test_debug_trace_subsystems_and_main!
   assert(tr.trace_tail_json(10_u64).contains?("pci"))
   assert(tr.reset_snapshot_json.contains?("guest-reboot"))
   assert(tr.devices_json.contains?("nvme"))
-  puts("  [ok] debug_trace (record/MMIO/IRQ/unmapped/reset_snapshot + JSON exports)")
+
+  # Phase 2 bounded fixed-size trace ring, monotonic TTL expiry & virtio-vsock write/error tracking
+  t0 = Clock.monotonic_ns
+  st_on = tr.set_trace_at!(true, 10_u64, t0)
+  assert(st_on.contains?("\"enabled\":true"))
+  assert(st_on.contains?("\"ttl_sec\":60"))
+  assert(st_on.contains?("\"remaining_sec\":60"))
+  assert(tr.trace_enabled?)
+
+  tr.record_mmio_write!("virtio-vsock", 0x14_u64, 0x00_u64)
+  tr.record_mmio_write!("virtio-vsock", 0x14_u64, 0x01_u64)
+  tr.record_mmio_write!("virtio-vsock", 0x14_u64, 0x03_u64)
+  tr.record_mmio_write!("virtio-vsock", 0x14_u64, 0x0B_u64)
+  tr.record_mmio_write!("virtio-vsock", 0x14_u64, 0x0F_u64)
+  tr.record_device_error!("virtio-vsock", "activate_err", 0x14_u64, 0x0F_u64, 1_u64)
+  devs_j = tr.devices_json
+  assert(devs_j.contains?("\"name\":\"virtio-vsock\""))
+  assert(devs_j.contains?("\"writes\":5"))
+  assert(devs_j.contains?("\"errors\":1"))
+  assert(devs_j.contains?("\"last_err_code\":1"))
+  assert(devs_j.contains?("\"last_status\":15"))
+
+  # Verify bounded fixed-size ring wrap increments dropped without dynamic heap growth
+  wi = 0_u64
+  while wi < dbg.TRACE_RING_CAP + 25_u64
+    tr.record_mmio_write!("virtio-vsock", 0x1000_u64, wi)
+    wi += 1_u64
+  end
+  test.eq!(tr.trace_ring.size, dbg.TRACE_RING_CAP)
+  tail_j = tr.trace_tail_json(16_u64)
+  assert(tail_j.contains?("\"enabled\":true"))
+  assert(tail_j.contains?("\"entries\":["))
+  assert(tail_j.contains?("\"device_kind\":\"virtio-vsock\""))
+  assert(tail_j.contains?("\"timestamp_ms\":"))
+  assert(tr.trace_dropped >= 25_u64)
+
+  # Verify monotonic TTL expiry auto-disables cleanly
+  assert(!tr.poll_trace_expiry_at!(t0 + 59_000_000_000))
+  assert(tr.trace_enabled?)
+  assert(tr.poll_trace_expiry_at!(t0 + 60_000_000_000))
+  assert(!tr.trace_enabled?)
+  test.eq!(tr.remaining_sec_at(t0 + 60_000_000_000), 0_u64)
+
+  puts("  [ok] debug_trace (record/MMIO/IRQ/unmapped/reset_snapshot/set_trace/TTL/ring-wrap/vsock-err + JSON exports)")
 
   # subsystems.dm
   assert(subs.subsystem_total_valid?(21_u64, 4_u64))
