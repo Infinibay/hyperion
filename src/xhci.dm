@@ -562,7 +562,9 @@ impl XhciController
     ports = Array[UInt32].new
     p = 0_u8
     while p < mp
-      ports.push!(PORTSC_PP) # Port Power on, disconnected
+      # xHCI 1.0/1.2 §4.19.1.1-2: empty powered ports MUST report PLS=5 (RxDetect),
+      # never PLS=0 (U0); Windows 11 USBHUB3.SYS fails ROOT_HUB30 with Code 43 if PLS=0 while CCS=0.
+      ports.push!(PORTSC_PP | (5_u32 << PORTSC_PLS_SHIFT))
       p += 1_u8
     end
     slots = Array[XhciSlot].new
@@ -818,12 +820,8 @@ impl XhciController
     if (val & PORTSC_PED) != 0_u32
       next_v = next_v & (PORTSC_PED ^ 0xFFFF_FFFF_u32)
     end
-    # Port Power (PP) is RW
-    if (val & PORTSC_PP) != 0_u32
-      next_v = next_v | PORTSC_PP
-    else
-      next_v = next_v & (PORTSC_PP ^ 0xFFFF_FFFF_u32)
-    end
+    # HCCPARAMS1.PPC=0 -> Port Power (PP) is hardwired 1 (RO per xHCI §5.4.8)
+    next_v = next_v | PORTSC_PP
     # Link Write Strobe (LWS) updates PLS
     if (val & PORTSC_LWS) != 0_u32
       next_v = (next_v & (PORTSC_PLS_MASK ^ 0xFFFF_FFFF_u32)) | (val & PORTSC_PLS_MASK)
@@ -1013,7 +1011,7 @@ impl XhciController
           @portsc[pi] = PORTSC_PP | PORTSC_CCS | PORTSC_CSC | (7_u32 << PORTSC_PLS_SHIFT) | spd_bits
         end
       else
-        @portsc[pi] = PORTSC_PP
+        @portsc[pi] = PORTSC_PP | (5_u32 << PORTSC_PLS_SHIFT) # RxDetect
       end
       @portpmsc[pi] = 0_u32
       pi += 1_u64

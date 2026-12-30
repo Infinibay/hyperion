@@ -2493,6 +2493,7 @@ impl VirtualMachine
           @xhci_msix_table.mmio_write!(off, len, val)
           flush_xhci_msix!
         else
+          @debug.record_mmio_write!("qemu-xhci", off, val)
           @xhci_devices[0].mmio_write!(addr, len, val, mut @mem)
           deliver_xhci_irq!
         end

@@ -985,8 +985,9 @@ impl PciDeviceConfig
     )
     d.set_subsystem!(XHCI_PCI_SUBSYS_VENDOR, XHCI_PCI_SUBSYS_DEVICE)
     d.set_irq!(irq, 1_u8)
-    # Serial Bus Release Number (SBRN) at PCI config 0x60 = 0x30 (USB 3.0)
+    # Serial Bus Release Number (SBRN=0x30 USB 3.0) + Frame Length Adjustment (FLADJ=0x20)
     d.config[0x60] = 0x30_u8
+    d.config[0x61] = 0x20_u8
     # BAR0: 16 KiB 64-bit non-prefetchable MMIO (Caps 0x00, Op 0x40, ExtCaps 0x400, Ports 0x440, RT 0x1000, DB 0x2000, MSI-X 0x3000)
     d.add_bar!(PciBar.mmio64(0_u8, bar0_base, 16384_u64, false))
     if msix_vectors > 0_u16
