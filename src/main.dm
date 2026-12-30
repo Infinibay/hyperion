@@ -32,6 +32,7 @@ import ahci
 import hdi
 import fb_shm
 import hda
+import usbredir
 import debug_trace
 import boot
 import vmm
@@ -1023,10 +1024,10 @@ def run_io_reactor!(
       wake_all_vcpus!(vm_box, pthread_ids)
     end
 
-    # Poll background I/O (1ms cadence when HDA audio is actively streaming for sub-2ms jitter;
-    # 4ms = 250 Hz when idle for low background CPU).
+    # Poll background I/O (1ms cadence when HDA audio or remote USB redirection is active for
+    # sub-2ms jitter; 4ms = 250 Hz when idle for low background CPU).
     frame_seq = vm_box[0].poll_background_io!
-    audio_busy = vm_box[0].audio_active?
+    audio_busy = vm_box[0].audio_active? || vm_box[0].usb_active?
     if frame_seq > 0_u64 && ctl_box.size > 0_u64
       ctl_box[0].broadcast_frame_ready!(frame_seq)
     end
@@ -1178,6 +1179,7 @@ struct SessionOutcome
   last_error: String
   orig_fb_shm_path: String
   orig_audio_shm_path: String
+  orig_usb_redir_sockets: Array[String]
   prev_hfb0_seq: UInt64
 end
 
@@ -1191,6 +1193,7 @@ def run_vm_session!(
   next_cfg_out: Array[vmm.VmConfig],
   hfb0_carry: Array[fb_shm.Hfb0Shm],
   hau0_carry: Array[hda.Hau0Shm],
+  usb_carry: Array[usbredir.UsbRedirServer],
   debug_carry: Array[debug_trace.DebugTracer]
 ) -> SessionOutcome
   total_vcpus = vm.vcpus.size
@@ -1238,13 +1241,20 @@ def run_vm_session!(
 
   orig_fb_path = vm_box[0].config.fb_shm_path.to_string
   orig_audio_path = vm_box[0].config.audio_shm_path.to_string
+  orig_usb_socks = Array[String].new
+  usi = 0_u64
+  while usi < vm_box[0].config.usb_redir_sockets.size
+    orig_usb_socks.push!(vm_box[0].config.usb_redir_sockets[usi].to_string)
+    usi += 1_u64
+  end
   prev_seq = vm_box[0].last_hfb0_seq
 
   if should_reboot
     next_cfg_out.clear!
-    next_cfg_out.push!(vm_box[0].clone_config_for_reboot(true, true))
+    next_cfg_out.push!(vm_box[0].clone_config_for_reboot(true, true, true))
     vm_box[0].detach_hfb0_for_reboot!(hfb0_carry)
     vm_box[0].detach_hau0_for_reboot!(hau0_carry)
+    vm_box[0].detach_usbredir_for_reboot!(usb_carry)
     vm_box[0].detach_debug_for_reboot!(debug_carry, "guest-reset")
   end
 
@@ -1267,6 +1277,7 @@ def run_vm_session!(
     last_error: last_err,
     orig_fb_shm_path: orig_fb_path,
     orig_audio_shm_path: orig_audio_path,
+    orig_usb_redir_sockets: take orig_usb_socks,
     prev_hfb0_seq: prev_seq
   )
 end
@@ -1278,11 +1289,12 @@ def run_vm_concurrent_loop!(
   next_cfg_out = Array[vmm.VmConfig].new
   hfb0_carry = Array[fb_shm.Hfb0Shm].new
   hau0_carry = Array[hda.Hau0Shm].new
+  usb_carry = Array[usbredir.UsbRedirServer].new
   debug_carry = Array[debug_trace.DebugTracer].new
-  outcome = run_vm_session!(take vm, ctl_box, next_cfg_out, hfb0_carry, hau0_carry, debug_carry)
+  outcome = run_vm_session!(take vm, ctl_box, next_cfg_out, hfb0_carry, hau0_carry, usb_carry, debug_carry)
 
   if outcome.should_reboot && next_cfg_out.size > 0_u64
-    next_cfg = vmm.clone_vm_config(next_cfg_out[0], false, false, false)
+    next_cfg = vmm.clone_vm_config(next_cfg_out[0], false, false, false, false)
     uefi_code = next_cfg.uefi_code_path.to_string
     uefi_vars = next_cfg.uefi_vars_path.to_string
     orig_fb_path = outcome.orig_fb_shm_path.to_string
@@ -1301,6 +1313,9 @@ def run_vm_concurrent_loop!(
           hau0_carry[0].set_shutdown!
           hau0_carry[0].close!
         end
+        if usb_carry.size > 0_u64
+          usb_carry[0].close_all!
+        end
         if ctl_box.size > 0_u64
           ctl_box[0].broadcast_event!("SHUTDOWN", "{\"guest\":false,\"reason\":\"reboot-failed\"}")
           ctl_box[0].close!
@@ -1313,6 +1328,9 @@ def run_vm_concurrent_loop!(
     end
     if hau0_carry.size > 0_u64
       new_vm.attach_hau0_from_reboot!(hau0_carry, orig_audio_path)
+    end
+    if usb_carry.size > 0_u64
+      new_vm.attach_usbredir_from_reboot!(usb_carry, outcome.orig_usb_redir_sockets)
     end
     if debug_carry.size > 0_u64
       new_vm.attach_debug_from_reboot!(debug_carry)

@@ -55,6 +55,12 @@ pub const ICH9_LPC_DEVICE_ID: UInt16 = 0x2918_u16
 pub const ICH9_AHCI_DEVICE_ID: UInt16 = 0x2922_u16
 pub const INTEL_HDA_DEVICE_ID: UInt16 = 0x293E_u16
 
+# Standard QEMU/Red Hat PCIe xHCI 1.0/1.2 USB 3.0 Host Controller (1B36:000D, Class 0x0C0330)
+pub const XHCI_PCI_VENDOR_ID: UInt16 = 0x1B36_u16
+pub const XHCI_PCI_DEVICE_ID: UInt16 = 0x000D_u16
+pub const XHCI_PCI_SUBSYS_VENDOR: UInt16 = 0x1AF4_u16
+pub const XHCI_PCI_SUBSYS_DEVICE: UInt16 = 0x1100_u16
+
 # Standard Inter-VM Shared Memory (ivshmem-plain) PCI IDs
 pub const IVSHMEM_VENDOR_ID: UInt16 = 0x1AF4_u16
 pub const IVSHMEM_DEVICE_ID: UInt16 = 0x1110_u16
@@ -959,6 +965,33 @@ impl PciDeviceConfig
     d.set_subsystem!(HYPERION_VENDOR_ID, 0x0403_u16)
     d.set_irq!(irq, 1_u8)
     d.add_bar!(PciBar.mmio32(0_u8, bar0_base, 16384_u64, false))
+    d
+  end
+
+  # Standard xHCI 1.0/1.2 USB 3.0 Host Controller (1B36:000D, Class 0x0C0330, BAR0 = 16 KiB 64-bit MMIO + MSI-X).
+  # Supported natively out of the box by Windows 11 `USBXHCI.SYS` and Linux `xhci_hcd`.
+  pub def xhci(
+    slot: UInt8,
+    bar0_base: UInt64,
+    irq: UInt8,
+    bus: UInt8 = 0_u8,
+    fn_num: UInt8 = 0_u8,
+    msix_vectors: UInt16 = 4_u16
+  ) -> PciDeviceConfig
+    d = PciDeviceConfig.create(
+      bus, slot, fn_num, "qemu-xhci",
+      XHCI_PCI_VENDOR_ID, XHCI_PCI_DEVICE_ID,
+      0x0C_u8, 0x03_u8, 0x30_u8, 1_u8, 0x00_u8
+    )
+    d.set_subsystem!(XHCI_PCI_SUBSYS_VENDOR, XHCI_PCI_SUBSYS_DEVICE)
+    d.set_irq!(irq, 1_u8)
+    # Serial Bus Release Number (SBRN) at PCI config 0x60 = 0x30 (USB 3.0)
+    d.config[0x60] = 0x30_u8
+    # BAR0: 16 KiB 64-bit non-prefetchable MMIO (Caps 0x00, Op 0x40, ExtCaps 0x400, Ports 0x440, RT 0x1000, DB 0x2000, MSI-X 0x3000)
+    d.add_bar!(PciBar.mmio64(0_u8, bar0_base, 16384_u64, false))
+    if msix_vectors > 0_u16
+      _ = d.add_msix_cap!(msix_vectors, 0_u8, 0x3000_u32, 0_u8, 0x3800_u32)
+    end
     d
   end
 

@@ -89,6 +89,7 @@ pub enum HyperionCtlCommand =
   VmFramebufferInfo |
   VmSetDisplaySize(UInt32, UInt32) |
   VmAudioInfo |
+  VmUsbInfo |
   VmShmInfo |
   VmStats |
   VmMetrics |
@@ -275,6 +276,8 @@ pub def parse_hyperionctl_request(raw: StrView) -> Result[HyperionCtlRequest, St
     HyperionCtlCommand::VmSetDisplaySize(w.to_u32, h.to_u32)
   elsif op == "vm.audio_info"
     HyperionCtlCommand::VmAudioInfo
+  elsif op == "vm.usb_info"
+    HyperionCtlCommand::VmUsbInfo
   elsif op == "vm.shm_info"
     HyperionCtlCommand::VmShmInfo
   elsif op == "vm.stats"
@@ -652,6 +655,43 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       else
         jb.kv_bool!("enabled", false)
         jb.kv_str!("shm_path", "")
+      end
+      HyperionCtlResponse.success(req.id, jb.finish_object!)
+
+    when HyperionCtlCommand::VmUsbInfo
+      jb = json.JsonBuilder.object
+      if vm.xhci_devices.size > 0_u64
+        jb.kv_bool!("enabled", true)
+        jb.kv_str!("controller", "qemu-xhci")
+        jb.kv_i64!("pci_slot", vm.xhci_pci_slot.to_int)
+        jb.kv_i64!("irq_line", vm.xhci_irq_line.to_int)
+        jb.kv_bool!("running", vm.xhci_devices[0].running?)
+        jb.kv_i64!("max_slots", vm.xhci_devices[0].max_slots.to_int)
+        jb.kv_i64!("max_ports", vm.xhci_devices[0].max_ports.to_int)
+        jb.kv_i64!("irq_count", vm.xhci_devices[0].irq_count.to_int)
+        jb.kv_i64!("pending_transfers", vm.xhci_devices[0].pending_xfers.size.to_int)
+        s_arr = json.JsonArrayBuilder.new
+        si = 0_u64
+        while si < vm.xhci_devices[0].usbredir_srv.slots.size
+          sb = json.JsonBuilder.object
+          sb.kv_i64!("slot", vm.xhci_devices[0].usbredir_srv.slots[si].slot_idx.to_int)
+          sb.kv_str!("socket_path", vm.xhci_devices[0].usbredir_srv.slots[si].socket_path)
+          sb.kv_bool!("listening", vm.xhci_devices[0].usbredir_srv.slots[si].listening?)
+          sb.kv_bool!("client_connected", vm.xhci_devices[0].usbredir_srv.slots[si].client_connected?)
+          sb.kv_bool!("device_connected", vm.xhci_devices[0].usbredir_srv.slots[si].device_connected)
+          sb.kv_i64!("vendor_id", vm.xhci_devices[0].usbredir_srv.slots[si].vendor_id.to_int)
+          sb.kv_i64!("product_id", vm.xhci_devices[0].usbredir_srv.slots[si].product_id.to_int)
+          sb.kv_i64!("speed", vm.xhci_devices[0].usbredir_srv.slots[si].speed.to_int)
+          sb.kv_i64!("port_num", vm.xhci_devices[0].usbredir_srv.slots[si].attached_port.to_int)
+          sb.kv_i64!("rx_packets", vm.xhci_devices[0].usbredir_srv.slots[si].rx_packets.to_int)
+          sb.kv_i64!("tx_packets", vm.xhci_devices[0].usbredir_srv.slots[si].tx_packets.to_int)
+          s_arr.push_raw!(sb.finish_object!)
+          si += 1_u64
+        end
+        jb.kv_raw!("redir_slots", s_arr.finish!)
+      else
+        jb.kv_bool!("enabled", false)
+        jb.kv_raw!("redir_slots", "[]")
       end
       HyperionCtlResponse.success(req.id, jb.finish_object!)
 
@@ -1278,6 +1318,7 @@ pub struct VmSpec
   enable_tablet: Bool
   enable_audio: Bool
   audio_shm_path: String
+  usb_redir_sockets: Array[String]
   cpu_pinning: Array[Int32]
   shm_devices: Array[SpecShmDevice]
   vsock_enabled: Bool
@@ -1397,6 +1438,7 @@ impl VmSpec
       enable_tablet: true,
       enable_audio: false,
       audio_shm_path: "".to_string,
+      usb_redir_sockets: Array[String].new,
       cpu_pinning: Array[Int32].new,
       shm_devices: Array[SpecShmDevice].new,
       vsock_enabled: false,
@@ -1557,6 +1599,14 @@ impl VmSpec
     if @vsock_enabled && @vsock_cid >= 3_u32
       cfg.with_vsock!(@vsock_cid)
     end
+    # USB redirection sockets (xHCI 1.2 + usbredir 0.7)
+    ui = 0_u64
+    while ui < @usb_redir_sockets.size
+      if !@usb_redir_sockets[ui].empty?
+        cfg.add_usb_redir_socket!(@usb_redir_sockets[ui])
+      end
+      ui += 1_u64
+    end
     cfg.with_hyperbus!(@enable_hyperbus)
     cfg.with_sandbox!(@sandbox)
     cfg
@@ -1668,6 +1718,16 @@ impl VmSpec
     vb.kv_bool!("enabled", @vsock_enabled)
     vb.kv_i64!("cid", @vsock_cid.to_int)
     jb.kv_raw!("vsock", vb.finish_object!)
+
+    if @usb_redir_sockets.size > 0_u64
+      u_arr = json.JsonArrayBuilder.new
+      ui = 0_u64
+      while ui < @usb_redir_sockets.size
+        u_arr.push_str!(@usb_redir_sockets[ui])
+        ui += 1_u64
+      end
+      jb.kv_raw!("usbRedirSockets", u_arr.finish!)
+    end
 
     jb.kv_str!("ctlSocketPath", @ctl_socket_path)
     jb.kv_str!("pidfilePath", @pidfile_path)
@@ -2001,6 +2061,28 @@ impl VmSpec
           if v >= 3 && json.get_bool(vs_raw, "enabled").none?
             spec.vsock_enabled = true
           end
+        end
+      when None then nil
+    end
+
+    # Parse usbRedirSockets[]
+    match json.get_raw(raw, "usbRedirSockets")
+      when Some(usb_raw)
+        n = json.array_len(usb_raw)
+        i = 0
+        while i < n
+          match json.array_get(usb_raw, i)
+            when Some(elem)
+              match parse_json_str_elem(elem)
+                when Some(s)
+                  if !s.empty?
+                    spec.usb_redir_sockets.push!(s)
+                  end
+                when None then nil
+              end
+            when None then nil
+          end
+          i += 1
         end
       when None then nil
     end

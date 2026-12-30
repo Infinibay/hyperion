@@ -27,6 +27,8 @@ import pflash
 import hpet
 import ahci
 import hda
+import xhci
+import usbredir
 import vhost
 import fb_shm
 import observability as obs
@@ -151,6 +153,8 @@ pub struct VmConfig
   enable_tablet: Bool
   enable_audio: Bool
   audio_shm_path: String
+  enable_xhci: Bool
+  usb_redir_sockets: Array[String]
   enable_gpu_2d: Bool
   agent_channels: Array[String]
   agent_channel_sockets: Array[String]
@@ -234,6 +238,8 @@ impl VmConfig
       enable_tablet: true,
       enable_audio: false,
       audio_shm_path: "".to_string,
+      enable_xhci: false,
+      usb_redir_sockets: Array[String].new,
       enable_gpu_2d: true,
       agent_channels: Array[String].new,
       agent_channel_sockets: Array[String].new,
@@ -333,6 +339,17 @@ impl VmConfig
     @audio_shm_path = if enabled then shm_path.to_string else "".to_string end
   end
 
+  pub def with_xhci!(enabled: Bool = true)
+    @enable_xhci = enabled
+  end
+
+  pub def add_usb_redir_socket!(socket_path: StrView)
+    if !socket_path.empty?
+      @enable_xhci = true
+      @usb_redir_sockets.push!(socket_path.to_string)
+    end
+  end
+
   pub def with_cpu_pinning!(take cores: Array[Int32])
     @cpu_pinning = take cores
   end
@@ -371,7 +388,8 @@ pub def clone_vm_config(
   cfg: VmConfig,
   clear_boot_once: Bool = false,
   clear_fb_shm: Bool = false,
-  clear_audio_shm: Bool = false
+  clear_audio_shm: Bool = false,
+  clear_usb_redir: Bool = false
 ) -> VmConfig
   pin_copy = Array[Int32].new
   pi = 0_u64
@@ -443,6 +461,14 @@ pub def clone_vm_config(
   next_boot_once = if clear_boot_once then "".to_string else cfg.boot_once.to_string end
   next_fb_path = if clear_fb_shm then "".to_string else cfg.fb_shm_path.to_string end
   next_audio_path = if clear_audio_shm then "".to_string else cfg.audio_shm_path.to_string end
+  usb_socks_copy = Array[String].new
+  if !clear_usb_redir
+    ui = 0_u64
+    while ui < cfg.usb_redir_sockets.size
+      usb_socks_copy.push!(cfg.usb_redir_sockets[ui].to_string)
+      ui += 1_u64
+    end
+  end
 
   VmConfig.new(
     vm_id: cfg.vm_id.to_string,
@@ -494,6 +520,8 @@ pub def clone_vm_config(
     enable_tablet: cfg.enable_tablet,
     enable_audio: cfg.enable_audio,
     audio_shm_path: next_audio_path,
+    enable_xhci: cfg.enable_xhci,
+    usb_redir_sockets: take usb_socks_copy,
     enable_gpu_2d: cfg.enable_gpu_2d,
     agent_channels: take ch_copy,
     agent_channel_sockets: take chs_copy,
@@ -652,6 +680,10 @@ pub struct VirtualMachine
   hda_devices: Array[hda.HdaController]
   hda_pci_slot: UInt8
   hda_irq_line: UInt8
+  xhci_devices: Array[xhci.XhciController]
+  xhci_pci_slot: UInt8
+  xhci_irq_line: UInt8
+  xhci_msix_table: pci.MsixTable
   serial: devices.Serial16550
   cmos: devices.CmosRtc
   ps2: devices.Ps2Controller
@@ -1282,6 +1314,22 @@ impl VirtualMachine
       hda_devices.push!(take hda_dev)
     end
 
+    # 6k. PCIe xHCI 1.2 USB 3.0 Controller (1B36:000D) + `usbredir` 0.7 Unix Socket Server
+    xhci_devices = Array[xhci.XhciController].new
+    xhci_pci_slot: UInt8 = 0_u8
+    xhci_irq_line: UInt8 = 0_u8
+    xhci_msix_table = pci.MsixTable.create(4_u16, 0x3000_u64, 0x3800_u64)
+    if cfg.enable_xhci || cfg.usb_redir_sockets.size > 0_u64
+      xhci_pci_slot = pci_bus.alloc_dev_slot!
+      xhci_bar0 = pci_bus.alloc_mmio32!(xhci.XHCI_MMIO_SIZE)
+      xhci_irq_line = acpi.pci_prt_gsi(xhci_pci_slot.to_u64, 0_u64).to_u8
+      pci_bus.add_device!(pci.PciDeviceConfig.xhci(xhci_pci_slot, xhci_bar0, xhci_irq_line, 0_u8, 0_u8, 4_u16))
+      xhci_dev = xhci.XhciController.create_with_usbredir(xhci_bar0, 16_u8, 8_u8, cfg.usb_redir_sockets)
+      _ = device_bus.register_mmio!("qemu-xhci", xhci_bar0, xhci.XHCI_MMIO_SIZE, DEV_KIND_XHCI, 0_u32, 0_u8, true)
+      device_bus.register_irq_route!("qemu-xhci", 0_u32, xhci_irq_line.to_u32, 4_u16, pci.pci_bdf(0_u64, xhci_pci_slot.to_u64, 0_u64).to_u16)
+      xhci_devices.push!(take xhci_dev)
+    end
+
     # 7. Populate OVMF fw_cfg tables (E820, ACPI/table-loader, SMBIOS, 64-bit PCI aperture, bootorder)
     fw_cfg = firmware.FwCfg.create(vcpu_count, vcpu_count, mem.low_ram_size, cfg.serial_stdout)
     boot.populate_fw_cfg!(
@@ -1358,6 +1406,10 @@ impl VirtualMachine
       hda_devices: take hda_devices,
       hda_pci_slot: hda_pci_slot,
       hda_irq_line: hda_irq_line,
+      xhci_devices: take xhci_devices,
+      xhci_pci_slot: xhci_pci_slot,
+      xhci_irq_line: xhci_irq_line,
+      xhci_msix_table: take xhci_msix_table,
       serial: take serial,
       cmos: take cmos,
       ps2: take ps2,
@@ -1793,6 +1845,16 @@ impl VirtualMachine
         next
       end
 
+      # 1c. PCIe xHCI 1.2 BAR0 (16 KiB 64-bit MMIO + MSI-X)
+      if @xhci_devices.size > 0_u64 && ch.dev_slot == @xhci_pci_slot && ch.fn_num == 0_u8 && ch.bar_index == 0_u8
+        _ = @device_bus.relocate_mmio_u32!(DEV_KIND_XHCI, 0_u32, 0_u8, ch.new_base, ch.mem_enabled)
+        if ch.new_base != 0_u64
+          @xhci_devices[0].set_base_gpa!(ch.new_base)
+        end
+        ci += 1_u64
+        next
+      end
+
       # 2. IVSHMEM Shared-Memory PCI Devices (BAR0 stub + BAR2 64-bit MAP_SHARED KVM memslot)
       handled_shm = false
       hi = 0_u64
@@ -1955,6 +2017,13 @@ impl VirtualMachine
     if !asserted && @hda_devices.size > 0_u64 && @hda_irq_line == gsi
       if @hda_devices[0].irq_asserted?
         asserted = true
+      end
+    end
+    if !asserted && @xhci_devices.size > 0_u64 && @xhci_irq_line == gsi
+      if !@pci_bus.device_msix_enabled?(0_u8, @xhci_pci_slot, 0_u8)
+        if @xhci_devices[0].irq_asserted?
+          asserted = true
+        end
       end
     end
     if !asserted
@@ -2124,6 +2193,18 @@ impl VirtualMachine
         @debug.record_mmio_read!("ich9-hda", off, v)
         return v
       end
+    elsif reg.kind == DEV_KIND_XHCI
+      if @xhci_devices.size > 0_u64
+        off = addr - reg.base_gpa
+        if off >= xhci.XHCI_MSIX_BASE
+          v = @xhci_msix_table.mmio_read(off, len)
+          @debug.record_mmio_read!("xhci-msix", off, v)
+          return v
+        end
+        v = @xhci_devices[0].mmio_read(addr, len)
+        @debug.record_mmio_read!("qemu-xhci", off, v)
+        return v
+      end
     elsif reg.kind == DEV_KIND_TPM_CRB
       v = @tpm.mmio_read(addr, len)
       @debug.record_mmio_read!("tpm-crb", addr - reg.base_gpa, v)
@@ -2204,6 +2285,48 @@ impl VirtualMachine
       return @device_bus.custom_mmio_read(reg.device_id, addr - reg.base_gpa, len)
     end
     0_u64
+  end
+
+  def deliver_xhci_irq!
+    return if @xhci_devices.size == 0_u64
+    if @pci_bus.device_msix_enabled?(0_u8, @xhci_pci_slot, 0_u8)
+      if @xhci_devices[0].take_msix_pending!
+        if @pci_bus.device_msix_can_deliver?(0_u8, @xhci_pci_slot, 0_u8) && !@xhci_msix_table.vector_masked?(0_u16)
+          match @xhci_msix_table.entry_at(0_u16)
+            when Some(ent)
+              if ent.configured?
+                _ = @vm.signal_msi(ent.addr_lo, ent.addr_hi, ent.data)
+                @xhci_msix_table.clear_pending!(0_u16)
+                @stats.irqs_injected += 1_u64
+                @debug.record_irq!("qemu-xhci", 0_u64)
+              end
+            when None then nil
+          end
+        else
+          @xhci_msix_table.set_pending!(0_u16)
+        end
+      end
+    else
+      _ = @xhci_devices[0].take_msix_pending!
+      sync_pci_gsi_level!(@xhci_irq_line)
+    end
+  end
+
+  def flush_xhci_msix!
+    return if @xhci_devices.size == 0_u64
+    return unless @pci_bus.device_msix_can_deliver?(0_u8, @xhci_pci_slot, 0_u8)
+    if @xhci_msix_table.pending?(0_u16) && !@xhci_msix_table.vector_masked?(0_u16)
+      match @xhci_msix_table.entry_at(0_u16)
+        when Some(ent)
+          if ent.configured?
+            _ = @vm.signal_msi(ent.addr_lo, ent.addr_hi, ent.data)
+            @xhci_msix_table.clear_pending!(0_u16)
+            @stats.irqs_injected += 1_u64
+            @debug.record_irq!("qemu-xhci", 0_u64)
+          end
+        when None then nil
+      end
+    end
   end
 
   def deliver_msix_or_intx!(sidx: UInt64, vector: UInt16)
@@ -2361,6 +2484,18 @@ impl VirtualMachine
       if @hda_devices.size > 0_u64
         @hda_devices[0].mmio_write!(addr, len, val, mut @mem)
         sync_pci_gsi_level!(@hda_irq_line)
+      end
+    elsif reg.kind == DEV_KIND_XHCI
+      if @xhci_devices.size > 0_u64
+        off = addr - reg.base_gpa
+        if off >= xhci.XHCI_MSIX_BASE
+          @debug.record!("qemu-xhci", "msix_w", off, val, len.to_u64)
+          @xhci_msix_table.mmio_write!(off, len, val)
+          flush_xhci_msix!
+        else
+          @xhci_devices[0].mmio_write!(addr, len, val, mut @mem)
+          deliver_xhci_irq!
+        end
       end
     elsif reg.kind == DEV_KIND_TPM_CRB
       @tpm.mmio_write!(addr, len, val)
@@ -2785,6 +2920,12 @@ impl VirtualMachine
     @hda_devices[0].playback_active? || @hda_devices[0].capture_active?
   end
 
+  # Returns true while any remote `usbredir` device is attached (enables 1ms reactor cadence for sub-2ms gamepad/HID latency).
+  pub def usb_active? -> Bool
+    return false if @xhci_devices.size == 0_u64
+    @xhci_devices[0].usb_device_connected?
+  end
+
   # Advances real-time HDA audio DMA immediately if any stream is active, keeping
   # LPIB, DPLBASE, HAU0 ring, and PCI GSI level nanosecond-phase-locked to WALCLK.
   pub def poll_audio_fast!
@@ -2980,6 +3121,13 @@ impl VirtualMachine
       end
     end
 
+    # 0b. PCIe xHCI 1.2 `usbredir` 0.7 Unix socket polling & async transfer completion
+    if @xhci_devices.size > 0_u64
+      if @xhci_devices[0].poll_usbredir!(mut @mem) || @xhci_devices[0].irq_asserted?
+        deliver_xhci_irq!
+      end
+    end
+
     # 1. Bochs-VBE linear VRAM -> HFB0 SHM sync:
     #    32bpp fast path is prepared/executed lock-free outside mtx_box[0] in main.dm (60 Hz);
     #    only non-32bpp legacy boot modes fall back to inline sync_to_hfb0!.
@@ -3062,13 +3210,34 @@ impl VirtualMachine
   # - Optionally clears `fb_shm_path` during `VirtualMachine.create` so an existing
   #   live `Hfb0Shm` mapping can be seamlessly carried across the reboot without
   #   emitting `HFB0_FLAG_SHUTDOWN` or resetting monotonic `frame_seq`.
-  pub def clone_config_for_reboot(preserve_hfb0: Bool = true, preserve_hau0: Bool = true) -> VmConfig
+  pub def clone_config_for_reboot(preserve_hfb0: Bool = true, preserve_hau0: Bool = true, preserve_usbredir: Bool = true) -> VmConfig
     clone_vm_config(
       @config,
       true,
       preserve_hfb0 && @hfb0_devices.size > 0_u64,
-      preserve_hau0 && @hda_devices.size > 0_u64 && @hda_devices[0].shm_open?
+      preserve_hau0 && @hda_devices.size > 0_u64 && @hda_devices[0].shm_open?,
+      preserve_usbredir && @xhci_devices.size > 0_u64 && @xhci_devices[0].usbredir_srv.slot_count > 0_u64
     )
+  end
+
+  pub def detach_usbredir_for_reboot!(out_box: Array[usbredir.UsbRedirServer])
+    return if @xhci_devices.size == 0_u64 || @xhci_devices[0].usbredir_srv.slot_count == 0_u64
+    carried = @xhci_devices[0].detach_usbredir_for_reboot!
+    out_box.push!(take carried)
+  end
+
+  pub def attach_usbredir_from_reboot!(src_box: Array[usbredir.UsbRedirServer], orig_sockets: Array[String])
+    return if src_box.size == 0_u64 || @xhci_devices.size == 0_u64
+    carried = src_box[0].detach_for_reboot!
+    src_box.clear!
+    @xhci_devices[0].attach_usbredir_from_reboot!(take carried)
+    mut socks = Array[String].new
+    i = 0_u64
+    while i < orig_sockets.size
+      socks.push!(orig_sockets[i].to_string)
+      i += 1_u64
+    end
+    @config.usb_redir_sockets = take socks
   end
 
   # Detaches live Hau0Shm mapping into `out_box` before dropping an old VirtualMachine on guest reboot
@@ -3202,6 +3371,9 @@ impl VirtualMachine
     if @hda_devices.size > 0_u64
       @hda_devices[0].shutdown_shm!
       @hda_devices[0].close!
+    end
+    if @xhci_devices.size > 0_u64
+      @xhci_devices[0].close!
     end
     bi = 0_u64
     while bi < @blk_devices.size

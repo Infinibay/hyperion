@@ -106,6 +106,7 @@ pub const DEV_KIND_HPET: UInt32 = 18_u32
 pub const DEV_KIND_AHCI: UInt32 = 19_u32
 pub const DEV_KIND_VIRTIO_VSOCK: UInt32 = 20_u32
 pub const DEV_KIND_HDA: UInt32 = 21_u32
+pub const DEV_KIND_XHCI: UInt32 = 22_u32
 pub const DEV_KIND_CUSTOM_GPU: UInt32 = 0x1000_u32
 pub const DEV_KIND_CUSTOM: UInt32 = 0x2000_u32
 
