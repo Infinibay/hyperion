@@ -31,10 +31,12 @@ import xhci
 import usbredir
 import vhost
 import fb_shm
+import helios_gpu
 import observability as obs
 import hyperbus as hbus
 import snapshot as snap
 import std.io.fs
+import std.io.path as fspath
 import std.os.sys
 
 # ============================================================================
@@ -156,6 +158,9 @@ pub struct VmConfig
   enable_xhci: Bool
   usb_redir_sockets: Array[String]
   enable_gpu_2d: Bool
+  gpu_driver_mode: String
+  helios_irq_sock_path: String
+  helios_gpu_subclass: UInt8
   agent_channels: Array[String]
   agent_channel_sockets: Array[String]
   shm_devices: Array[VmShmSpec]
@@ -241,6 +246,9 @@ impl VmConfig
       enable_xhci: false,
       usb_redir_sockets: Array[String].new,
       enable_gpu_2d: true,
+      gpu_driver_mode: "legacy".to_string,
+      helios_irq_sock_path: "".to_string,
+      helios_gpu_subclass: pci.HELIOS_GPU_SUBCLASS_VGA,
       agent_channels: Array[String].new,
       agent_channel_sockets: Array[String].new,
       shm_devices: Array[VmShmSpec].new,
@@ -334,6 +342,16 @@ impl VmConfig
     @fb_shm_path = fb_shm_path.to_string
   end
 
+  pub def with_gpu_driver_mode!(mode: StrView, irq_sock_path: StrView = "", subclass: UInt8 = 0x00_u8)
+    @gpu_driver_mode = if mode == "helios-wddm" then "helios-wddm".to_string else "legacy".to_string end
+    @helios_irq_sock_path = irq_sock_path.to_string
+    @helios_gpu_subclass = if subclass == pci.HELIOS_GPU_SUBCLASS_3D then pci.HELIOS_GPU_SUBCLASS_3D else pci.HELIOS_GPU_SUBCLASS_VGA end
+  end
+
+  pub def helios_wddm_mode? -> Bool
+    @gpu_driver_mode == "helios-wddm"
+  end
+
   pub def with_audio!(enabled: Bool = true, shm_path: StrView = "")
     @enable_audio = enabled
     @audio_shm_path = if enabled then shm_path.to_string else "".to_string end
@@ -375,7 +393,11 @@ impl VmConfig
       i += 1_u64
     end
     sb << "  Network        : VirtIO-Net tap=#{@tap_ifname}, queues=#{@net_queues}, vhost=#{@enable_vhost_net}\n"
-    sb << "  Display        : Bochs-VBE + VirtioGpu2d (#{@fb_width}x#{@fb_height}, shm=#{@fb_shm_path})\n"
+    if @gpu_driver_mode == "helios-wddm"
+      sb << "  Display        : Helios WDDM 2.x GPU 4859:0201 + Bochs-VBE/GOP (#{@fb_width}x#{@fb_height}, shm=#{@fb_shm_path}, irq_sock=#{@helios_irq_sock_path})\n"
+    else
+      sb << "  Display        : Bochs-VBE + VirtioGpu2d (#{@fb_width}x#{@fb_height}, shm=#{@fb_shm_path})\n"
+    end
     sb << "  Input/Balloon  : tablet=#{@enable_tablet}, balloon=#{@enable_balloon}, rng=#{@enable_rng}\n"
     sb << "  Serial Channels: #{@agent_channels.size} ports (VirtioChannel)\n"
     sb << "  SHM Devices    : #{@shm_devices.size}, vsock CID=#{@vsock_cid}\n"
@@ -523,6 +545,9 @@ pub def clone_vm_config(
     enable_xhci: cfg.enable_xhci,
     usb_redir_sockets: take usb_socks_copy,
     enable_gpu_2d: cfg.enable_gpu_2d,
+    gpu_driver_mode: cfg.gpu_driver_mode.to_string,
+    helios_irq_sock_path: cfg.helios_irq_sock_path.to_string,
+    helios_gpu_subclass: cfg.helios_gpu_subclass,
     agent_channels: take ch_copy,
     agent_channel_sockets: take chs_copy,
     shm_devices: take shm_copy,
@@ -702,6 +727,8 @@ pub struct VirtualMachine
   vga_vslot_idx: UInt64
   has_vga_vram: Bool
   vram_memslot_active: Bool
+  helios_gpu_devices: Array[helios_gpu.HeliosGpuDevice]
+  has_helios_gpu: Bool
   tpm: tpm.Tpm2Crb
   shm_devices: Array[pci.IvshmemPci]
   shm_slot_ids: Array[UInt32]
@@ -1155,7 +1182,8 @@ impl VirtualMachine
       device_bus.register_irq_route!("virtio-balloon", b_vslot_id, b_irq.to_u32, 4_u16, pci.pci_bdf(0_u64, b_slot.to_u64, 0_u64).to_u16)
     end
 
-    # 6g. VirtIO-VGA + Bochs-VBE Linear VRAM (Q35) / VirtIO GPU 2D
+    # 6g. Display & Unified Helios WDDM 2.x GPU (`4859:0201`) vs Legacy VirtIO-VGA + IVSHMEM
+    use_helios_wddm = cfg.gpu_driver_mode == "helios-wddm"
     gpu2d_dev = virtio.VirtioGpu2d.create(cfg.fb_width, cfg.fb_height)
     bochs_vbe = fb_shm.BochsVbeDisplay.create(Ffi.null, 0_u64, cfg.fb_width, cfg.fb_height)
     vram_slot_id: UInt32 = 0_u32
@@ -1165,8 +1193,90 @@ impl VirtualMachine
     vga_bar2_gpa: UInt64 = 0_u64
     vga_vslot_idx: UInt64 = 0_u64
     has_vga_vram = false
+    helios_gpu_devices = Array[helios_gpu.HeliosGpuDevice].new
+    has_helios_gpu = false
 
-    if cfg.enable_gpu_2d && cfg.use_q35
+    if use_helios_wddm
+      vram_size = pci.HELIOS_GPU_BAR0_SIZE
+      vga_pci_slot = pci_bus.alloc_dev_slot!
+      vram_bar0_gpa = pci_bus.alloc_mmio32!(vram_size)
+      vga_bar2_gpa = pci_bus.alloc_mmio32!(pci.HELIOS_GPU_BAR2_SIZE)
+      hg_irq = acpi.pci_prt_gsi(vga_pci_slot.to_u64, 0_u64).to_u8
+      vram_res = try mem.alloc_vram_slot!(vram_bar0_gpa, vram_size, "helios-gpu-vram")
+      _ = try vm.set_user_memory_region!(vram_res.slot_id, 0_u32, vram_res.gpa, vram_res.size, vram_res.userspace_addr)
+      vram_slot_id = vram_res.slot_id
+      has_vga_vram = true
+      bochs_vbe = fb_shm.BochsVbeDisplay.create(vram_res.host_ptr, vram_res.size, cfg.fb_width, cfg.fb_height)
+
+      mut hg_bar4_gpa: UInt64 = 0_u64
+      mut hg_shm_size: UInt64 = 0_u64
+      mut hg_shm_path = "".to_string
+      if cfg.shm_devices.size > 0_u64 && !cfg.shm_devices[0].path.empty? && cfg.shm_devices[0].size_mib > 0_u64
+        hg_shm_size = cfg.shm_devices[0].size_mib * 1048576_u64
+        hg_bar4_gpa = pci_bus.alloc_mmio64!(hg_shm_size)
+        hg_shm_path = cfg.shm_devices[0].path.to_string
+      end
+
+      hg_irq_sock = if !cfg.helios_irq_sock_path.empty?
+        cfg.helios_irq_sock_path.to_string
+      elsif !cfg.ctl_socket_path.empty?
+        fspath.join(fspath.dirname(cfg.ctl_socket_path), "#{cfg.vm_id}.helios-irq.sock")
+      else
+        "".to_string
+      end
+
+      mut hg = helios_gpu.HeliosGpuDevice.create(
+        cfg.vm_id,
+        vga_pci_slot,
+        hg_irq,
+        vram_bar0_gpa,
+        vram_size,
+        vga_bar2_gpa,
+        hg_bar4_gpa,
+        hg_shm_size,
+        0_u64,
+        cfg.fb_width,
+        cfg.fb_height,
+        hg_irq_sock,
+        hg_shm_path
+      )
+      hg_rom_gpa = pci_bus.alloc_mmio32!(hg.rom_size)
+      hg.rom_gpa = hg_rom_gpa
+
+      pci_bus.add_device!(pci.PciDeviceConfig.helios_gpu(
+        vga_pci_slot,
+        vram_bar0_gpa,
+        vram_size,
+        vga_bar2_gpa,
+        hg_bar4_gpa,
+        hg_shm_size,
+        hg_irq,
+        0_u8,
+        0_u8,
+        cfg.helios_gpu_subclass,
+        hg_rom_gpa,
+        hg.rom_size
+      ))
+
+      if hg_shm_size > 0_u64
+        mres = try mem.map_external_shm!(hg_shm_path, hg_bar4_gpa, hg_shm_size, false)
+        _ = try vm.set_user_memory_region!(mres.slot_id, 0_u32, mres.gpa, mres.size, mres.userspace_addr)
+        hg.set_shm_backing!(mres.host_ptr, mres.size, mres.slot_id)
+        boot_info.set_shm_device!(hg_bar4_gpa, hg_shm_size, cfg.vsock_cid)
+      end
+
+      _ = device_bus.register_pio!("bochs-vbe-dispi", VBE_DISPI_IOPORT_INDEX, 2_u16, DEV_KIND_BOCHS_VBE, 0_u32)
+      _ = device_bus.register_pio!("bochs-vga-io", VGA_IOPORT_BASE, 32_u16, DEV_KIND_BOCHS_VBE, 0_u32)
+      _ = device_bus.register_mmio!("helios-gpu-bar2", vga_bar2_gpa, pci.HELIOS_GPU_BAR2_SIZE, helios_gpu.DEV_KIND_HELIOS_GPU, 0_u32, 2_u8, true)
+      _ = device_bus.register_mmio_disabled("helios-gpu-rom", hg.rom_size, helios_gpu.DEV_KIND_HELIOS_GPU_ROM, 0_u32, pci.PCI_ROM_BAR_INDEX, false)
+      device_bus.register_irq_route!(
+        "helios-gpu", 0_u32, hg_irq.to_u32, pci.HELIOS_GPU_MSIX_VECTORS,
+        pci.pci_bdf(0_u64, vga_pci_slot.to_u64, 0_u64).to_u16
+      )
+      _ = hg.bind_kvm_ioeventfds!(vm, vga_bar2_gpa)
+      helios_gpu_devices.push!(take hg)
+      has_helios_gpu = true
+    elsif cfg.enable_gpu_2d && cfg.use_q35
       vram_size = 16_u64 * 1048576_u64
       vga_pci_slot = pci_bus.alloc_dev_slot!
       vram_bar0_gpa = pci_bus.alloc_mmio32!(vram_size)
@@ -1223,11 +1333,12 @@ impl VirtualMachine
     end
 
     # 6h. Generic IVSHMEM Shared-Memory PCI Devices (1AF4:1110 Rev 0x01, BAR0 stub + 64-bit BAR2 MAP_SHARED memslot)
+    # In `helios-wddm` mode, shm_devices[0] is unified into BAR4+5 of PCI 4859:0201 instead of 1AF4:1110.
     shm_devices = Array[pci.IvshmemPci].new
     shm_slot_ids = Array[UInt32].new
     shm_mapped = Array[Bool].new
     shm_memslot_active = Array[Bool].new
-    si = 0_u64
+    si = if use_helios_wddm then 1_u64 else 0_u64 end
     while si < cfg.shm_devices.size
       sspec = cfg.shm_devices[si]
       if !sspec.path.empty? && sspec.size_mib > 0_u64
@@ -1428,6 +1539,8 @@ impl VirtualMachine
       vga_vslot_idx: vga_vslot_idx,
       has_vga_vram: has_vga_vram,
       vram_memslot_active: has_vga_vram,
+      helios_gpu_devices: take helios_gpu_devices,
+      has_helios_gpu: has_helios_gpu,
       tpm: take tpm_dev,
       shm_devices: take shm_devices,
       shm_slot_ids: take shm_slot_ids,
@@ -1901,6 +2014,82 @@ impl VirtualMachine
         next
       end
 
+      # 2b. Unified Helios WDDM 2.x GPU (4859:0201): BAR0 VRAM, BAR2 Bochs/MSI-X/KMD + ioeventfd, BAR4+5 SHM, ROM BAR 0x30
+      if @has_helios_gpu && @helios_gpu_devices.size > 0_u64 && ch.dev_slot == @helios_gpu_devices[0].pci_slot && ch.fn_num == 0_u8
+        @debug.record!("helios-gpu", "bar_reloc", ch.bar_index.to_u64, ch.new_base, if ch.mem_enabled then 1_u64 else 0_u64 end)
+        if ch.bar_index == 0_u8
+          s_opt = @mem.slot_by_id(@vram_slot_id)
+          if s_opt.some?
+            slot = s_opt
+            en = ch.mem_enabled && ch.new_base != 0_u64
+            if @vram_memslot_active
+              _ = @vm.set_user_memory_region!(@vram_slot_id, 0_u32, 0_u64, 0_u64, slot.userspace_addr)
+              @vram_memslot_active = false
+            end
+            if ch.new_base != 0_u64
+              _ = @mem.relocate_slot!(@vram_slot_id, ch.new_base)
+              @vram_bar0_gpa = ch.new_base
+              @helios_gpu_devices[0].bar0_gpa = ch.new_base
+            end
+            if en
+              vres = @vm.set_user_memory_region!(@vram_slot_id, 0_u32, ch.new_base, slot.size, slot.userspace_addr)
+              if vres.ok?
+                @vram_memslot_active = true
+              end
+            end
+          end
+          ci += 1_u64
+          next
+        elsif ch.bar_index == 2_u8
+          _ = @device_bus.relocate_mmio_u32!(helios_gpu.DEV_KIND_HELIOS_GPU, 0_u32, 2_u8, ch.new_base, ch.mem_enabled)
+          if ch.new_base != 0_u64
+            @vga_bar2_gpa = ch.new_base
+            @helios_gpu_devices[0].bar2_gpa = ch.new_base
+          end
+          if ch.mem_enabled && ch.new_base != 0_u64
+            _ = @helios_gpu_devices[0].bind_kvm_ioeventfds!(@vm, ch.new_base)
+          else
+            @helios_gpu_devices[0].unbind_kvm_ioeventfds!(@vm)
+          end
+          ci += 1_u64
+          next
+        elsif ch.bar_index == 4_u8
+          if ch.new_base != 0_u64
+            @helios_gpu_devices[0].bar4_gpa = ch.new_base
+          end
+          if @helios_gpu_devices[0].shm_mapped
+            sid = @helios_gpu_devices[0].shm_slot_id
+            s_opt = @mem.slot_by_id(sid)
+            if s_opt.some?
+              slot = s_opt
+              en = ch.mem_enabled && ch.new_base != 0_u64
+              if @helios_gpu_devices[0].shm_memslot_active
+                _ = @vm.set_user_memory_region!(sid, 0_u32, 0_u64, 0_u64, slot.userspace_addr)
+                @helios_gpu_devices[0].shm_memslot_active = false
+              end
+              if ch.new_base != 0_u64
+                _ = @mem.relocate_slot!(sid, ch.new_base)
+              end
+              if en
+                mres = @vm.set_user_memory_region!(sid, 0_u32, ch.new_base, slot.size, slot.userspace_addr)
+                if mres.ok?
+                  @helios_gpu_devices[0].shm_memslot_active = true
+                end
+              end
+            end
+          end
+          ci += 1_u64
+          next
+        elsif ch.bar_index == pci.PCI_ROM_BAR_INDEX
+          _ = @device_bus.relocate_mmio_u32!(helios_gpu.DEV_KIND_HELIOS_GPU_ROM, 0_u32, pci.PCI_ROM_BAR_INDEX, ch.new_base, ch.mem_enabled)
+          if ch.new_base != 0_u64
+            @helios_gpu_devices[0].rom_gpa = ch.new_base
+          end
+          ci += 1_u64
+          next
+        end
+      end
+
       # 3. VirtIO-VGA BAR0 (Linear VRAM KVM memslot), BAR2 (Bochs-VBE + MSI-X), BAR4 (VirtIO GPU)
       if @has_vga_vram && ch.dev_slot == @vga_pci_slot && ch.fn_num == 0_u8
         @debug.record!("virtio-vga", "bar_reloc", ch.bar_index.to_u64, ch.new_base, if ch.mem_enabled then 1_u64 else 0_u64 end)
@@ -2026,6 +2215,13 @@ impl VirtualMachine
         end
       end
     end
+    if !asserted && @has_helios_gpu && @helios_gpu_devices.size > 0_u64 && @helios_gpu_devices[0].irq_line == gsi
+      if !@pci_bus.device_msix_enabled?(0_u8, @helios_gpu_devices[0].pci_slot, 0_u8)
+        if @helios_gpu_devices[0].irq_asserted?
+          asserted = true
+        end
+      end
+    end
     if !asserted
       si = 0_u64
       while si < @virtio_slots.size
@@ -2144,6 +2340,9 @@ impl VirtualMachine
     elsif reg.kind == DEV_KIND_PCI_LEGACY
       @pci_bus.io_write!(port, size, val)
       apply_pci_bar_changes!
+      if @has_helios_gpu
+        flush_helios_gpu_msix!
+      end
     elsif reg.kind == DEV_KIND_FW_CFG
       _ = @fw_cfg.pio_write_with_mem!(port, size, val, mut @mem)
     elsif reg.kind == DEV_KIND_BOCHS_VBE
@@ -2213,6 +2412,32 @@ impl VirtualMachine
       v = @framebuffer.mmio_read(addr, len)
       @debug.record_mmio_read!("framebuffer", addr - reg.base_gpa, v)
       return v
+    elsif reg.kind == helios_gpu.DEV_KIND_HELIOS_GPU
+      if @helios_gpu_devices.size > 0_u64
+        off = addr - reg.base_gpa
+        if off < helios_gpu.BAR2_BOCHS_END
+          v = @bochs_vbe.mmio_read!(off, len)
+          @debug.record_mmio_read!("helios-bochs", off, v)
+          return v
+        elsif off < helios_gpu.BAR2_KMD_OFF
+          v = @helios_gpu_devices[0].msix_table.mmio_read(off, len)
+          @debug.record_mmio_read!("helios-msix", off, v)
+          return v
+        elsif off < helios_gpu.BAR2_KMD_END
+          v = @helios_gpu_devices[0].kmd_mmio_read(off, len)
+          @debug.record_mmio_read!("helios-kmd", off, v)
+          return v
+        end
+      end
+      return 0_u64
+    elsif reg.kind == helios_gpu.DEV_KIND_HELIOS_GPU_ROM
+      if @helios_gpu_devices.size > 0_u64
+        off = addr - reg.base_gpa
+        v = @helios_gpu_devices[0].rom_mmio_read(off, len)
+        @debug.record_mmio_read!("helios-rom", off, v)
+        return v
+      end
+      return 0_u64
     elsif reg.kind == DEV_KIND_BOCHS_VBE
       sidx = reg.device_id.to_u64
       off = addr - reg.base_gpa
@@ -2285,6 +2510,78 @@ impl VirtualMachine
       return @device_bus.custom_mmio_read(reg.device_id, addr - reg.base_gpa, len)
     end
     0_u64
+  end
+
+  def deliver_helios_gpu_irq!(vector: UInt16)
+    return if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    pci_slot = @helios_gpu_devices[0].pci_slot
+    irq_line = @helios_gpu_devices[0].irq_line
+    if @pci_bus.device_msix_enabled?(0_u8, pci_slot, 0_u8)
+      return if vector >= pci.HELIOS_GPU_MSIX_VECTORS
+      if @pci_bus.device_msix_can_deliver?(0_u8, pci_slot, 0_u8) && !@helios_gpu_devices[0].msix_table.vector_masked?(vector)
+        match @helios_gpu_devices[0].msix_table.entry_at(vector)
+          when Some(ent)
+            if ent.configured?
+              _ = @vm.signal_msi(ent.addr_lo, ent.addr_hi, ent.data)
+              @helios_gpu_devices[0].msix_table.clear_pending!(vector)
+              @stats.irqs_injected += 1_u64
+              @debug.record_irq!("helios-gpu", vector.to_u64)
+            end
+          when None then nil
+        end
+      else
+        @helios_gpu_devices[0].msix_table.set_pending!(vector)
+      end
+    else
+      sync_pci_gsi_level!(irq_line)
+    end
+  end
+
+  def flush_helios_gpu_msix!
+    return if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    pci_slot = @helios_gpu_devices[0].pci_slot
+    return unless @pci_bus.device_msix_can_deliver?(0_u8, pci_slot, 0_u8)
+    mut v = 0_u16
+    while v < pci.HELIOS_GPU_MSIX_VECTORS
+      if @helios_gpu_devices[0].msix_table.pending?(v) && !@helios_gpu_devices[0].msix_table.vector_masked?(v)
+        deliver_helios_gpu_irq!(v)
+      end
+      v += 1_u16
+    end
+  end
+
+  pub def helios_vsync_tfd -> Int32
+    return -1_i32 if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    @helios_gpu_devices[0].vsync_tfd
+  end
+
+  pub def helios_fence_efd -> Int32
+    return -1_i32 if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    @helios_gpu_devices[0].helios_fence_efd
+  end
+
+  pub def helios_irq_listen_fd -> Int32
+    return -1_i32 if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    @helios_gpu_devices[0].irq_listen_fd
+  end
+
+  pub def handle_helios_vsync_tick!
+    return if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    if @helios_gpu_devices[0].on_vsync_tick!
+      deliver_helios_gpu_irq!(helios_gpu.HELIOS_VEC_VSYNC)
+    end
+  end
+
+  pub def handle_helios_fence_event!
+    return if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    if @helios_gpu_devices[0].on_fence_event!
+      deliver_helios_gpu_irq!(helios_gpu.HELIOS_VEC_FENCE)
+    end
+  end
+
+  pub def accept_helios_irq_client!
+    return if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
+    _ = @helios_gpu_devices[0].accept_irq_client!
   end
 
   def deliver_xhci_irq!
@@ -2461,6 +2758,9 @@ impl VirtualMachine
     if reg.kind == DEV_KIND_PCI_ECAM
       @pci_bus.ecam_write!(addr, len, val)
       apply_pci_bar_changes!
+      if @has_helios_gpu
+        flush_helios_gpu_msix!
+      end
     elsif reg.kind == DEV_KIND_PFLASH
       if @pflash_devices.size > 0_u64
         @pflash_devices[0].mmio_write!(addr, len, val)
@@ -2502,6 +2802,24 @@ impl VirtualMachine
       @tpm.mmio_write!(addr, len, val)
     elsif reg.kind == DEV_KIND_FRAMEBUFFER
       @framebuffer.mmio_write!(addr, len, val)
+    elsif reg.kind == helios_gpu.DEV_KIND_HELIOS_GPU
+      if @helios_gpu_devices.size > 0_u64
+        off = addr - reg.base_gpa
+        if off < helios_gpu.BAR2_BOCHS_END
+          @bochs_vbe.mmio_write!(off, len, val)
+        elsif off < helios_gpu.BAR2_KMD_OFF
+          @debug.record!("helios-gpu", "msix_w", off, val, len.to_u64)
+          @helios_gpu_devices[0].msix_table.mmio_write!(off, len, val)
+          flush_helios_gpu_msix!
+        elsif off < helios_gpu.BAR2_KMD_END
+          @debug.record_mmio_write!("helios-kmd", off, val)
+          @helios_gpu_devices[0].kmd_mmio_write!(off, len, val)
+          sync_pci_gsi_level!(@helios_gpu_devices[0].irq_line)
+        end
+      end
+    elsif reg.kind == helios_gpu.DEV_KIND_HELIOS_GPU_ROM
+      # PCI Expansion ROM is strictly read-only
+      nil
     elsif reg.kind == DEV_KIND_BOCHS_VBE
       sidx = reg.device_id.to_u64
       off = addr - reg.base_gpa
@@ -3376,6 +3694,10 @@ impl VirtualMachine
     if @xhci_devices.size > 0_u64
       @xhci_devices[0].close!
     end
+    if @helios_gpu_devices.size > 0_u64
+      @helios_gpu_devices[0].unbind_kvm_ioeventfds!(@vm)
+      @helios_gpu_devices[0].close!
+    end
     bi = 0_u64
     while bi < @blk_devices.size
       @blk_devices[bi].close!
@@ -3526,6 +3848,11 @@ impl VirtualMachine
     @framebuffer.mmio_write!(@framebuffer.ctrl_gpa + 0x0C_u64, 4_u32, h.to_u64)
     @bochs_vbe.set_preferred_size!(w, h)
     @gpu2d.set_display_size!(w, h)
+    if @has_helios_gpu && @helios_gpu_devices.size > 0_u64
+      if @helios_gpu_devices[0].set_display_size!(w, h)
+        deliver_helios_gpu_irq!(helios_gpu.HELIOS_VEC_RESIZE)
+      end
+    end
     gi = 0_u64
     while gi < @virtio_slots.size
       if @virtio_slots[gi].kind == VSLOT_GPU2D

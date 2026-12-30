@@ -133,7 +133,9 @@ pub const SYS_EPOLL_WAIT: UInt32     = 232_u32
 pub const SYS_EPOLL_CTL: UInt32      = 233_u32
 pub const SYS_OPENAT: UInt32         = 257_u32
 pub const SYS_EPOLL_PWAIT: UInt32    = 281_u32
+pub const SYS_TIMERFD_CREATE: UInt32 = 283_u32
 pub const SYS_FALLOCATE: UInt32      = 285_u32
+pub const SYS_TIMERFD_SETTIME: UInt32 = 286_u32
 pub const SYS_EVENTFD2: UInt32       = 290_u32
 pub const SYS_ACCEPT4: UInt32        = 288_u32
 pub const SYS_GETRANDOM: UInt32      = 318_u32
@@ -346,6 +348,9 @@ impl SeccompBuilder
         push_unique_u32!(mut @syscalls, SYS_SENDMSG)
         push_unique_u32!(mut @syscalls, SYS_RECVMSG)
         push_unique_u32!(mut @syscalls, SYS_POLL)
+        push_unique_u32!(mut @syscalls, SYS_EVENTFD2)
+        push_unique_u32!(mut @syscalls, SYS_TIMERFD_CREATE)
+        push_unique_u32!(mut @syscalls, SYS_TIMERFD_SETTIME)
       when DeviceCapability::VirtioFs
         push_unique_u32!(mut @syscalls, SYS_OPENAT)
         push_unique_u32!(mut @syscalls, SYS_PREAD64)
@@ -420,8 +425,9 @@ impl SeccompBuilder
         push_unique_u32!(mut @syscalls, 318_u32) # getrandom
         push_unique_u32!(mut @syscalls, 293_u32) # pipe2
         push_unique_u32!(mut @syscalls, 291_u32) # epoll_create1
-        push_unique_u32!(mut @syscalls, 283_u32) # timerfd_create
-        push_unique_u32!(mut @syscalls, 286_u32) # timerfd_settime
+        push_unique_u32!(mut @syscalls, SYS_EVENTFD2)        # eventfd2 (290)
+        push_unique_u32!(mut @syscalls, SYS_TIMERFD_CREATE)  # timerfd_create (283)
+        push_unique_u32!(mut @syscalls, SYS_TIMERFD_SETTIME) # timerfd_settime (286)
         push_unique_u32!(mut @syscalls, 319_u32) # memfd_create
         push_unique_u32!(mut @syscalls, 32_u32)  # dup
         push_unique_u32!(mut @syscalls, 33_u32)  # dup2

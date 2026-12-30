@@ -26,6 +26,20 @@ pub const HYPERION_DEV_LPC_BRIDGE: UInt16 = 0x0002_u16
 pub const HYPERION_DEV_SHM: UInt16 = 0x0100_u16
 pub const HYPERION_DEV_FRAMEBUFFER: UInt16 = 0x0101_u16
 pub const HYPERION_DEV_ACCEL: UInt16 = 0x0200_u16
+pub const HYPERION_DEV_HELIOS_GPU: UInt16 = 0x0201_u16
+
+# Canonical Helios WDDM 2.x Unified Virtual GPU PCI Identity (RFC-0003 HYP-02/HYP-03)
+pub const HELIOS_GPU_SUBSYS_VENDOR: UInt16 = 0x4859_u16
+pub const HELIOS_GPU_SUBSYS_DEVICE: UInt16 = 0x0001_u16
+pub const HELIOS_GPU_REV_ID: UInt8 = 0x01_u8
+pub const HELIOS_GPU_CLASS_DISPLAY: UInt8 = 0x03_u8
+pub const HELIOS_GPU_SUBCLASS_VGA: UInt8 = 0x00_u8
+pub const HELIOS_GPU_SUBCLASS_3D: UInt8 = 0x02_u8
+pub const HELIOS_GPU_PROGIF: UInt8 = 0x00_u8
+pub const HELIOS_GPU_BAR0_SIZE: UInt64 = 16_777_216_u64
+pub const HELIOS_GPU_BAR2_SIZE: UInt64 = 65_536_u64
+pub const HELIOS_GPU_MSIX_VECTORS: UInt16 = 4_u16
+pub const PCI_ROM_BAR_INDEX: UInt8 = 6_u8
 
 # Generic PCI Accelerator / SHM Profile Kinds & Feature Flags
 pub const ACCEL_KIND_SHM: UInt32 = 1_u32
@@ -209,6 +223,21 @@ pub verified total def bar_probe_hi32(size: UInt64) -> res: UInt64
   ensures  res <= 0xFFFFFFFF_u64
 
   (UInt64::MAX - (size - 1)) / 4294967296
+end
+
+# PCI 3.0 Expansion ROM BAR (0x30) sizing probe value: bits [31:11] size mask, bit 0 enable
+pub verified total def rom_bar_probe_value(size: UInt64, enabled: Bool) -> res: UInt64
+  requires size >= 2048 && size <= 0x80000000_u64 && (size % 2048) == 0
+  ensures  res <= 0xFFFFFFFF_u64
+  ensures  (enabled ==> (res % 2) == 1)
+  ensures  (!enabled ==> (res % 2) == 0)
+
+  mask = 0xFFFFFFFF_u64 - (size - 1)
+  if enabled
+    mask + 1
+  else
+    mask
+  end
 end
 
 pub verified total def pci_slot_valid?(dev: UInt64, fn_num: UInt64) -> res: Bool
@@ -601,6 +630,13 @@ pub struct PciDeviceConfig
   next_cap_ptr: UInt8
   last_cap_next_off: UInt8
   msix_cap_off: UInt8
+  has_rom: Bool
+  rom_base: UInt64
+  rom_committed_base: UInt64
+  rom_size: UInt64
+  rom_enabled: Bool
+  rom_committed_enabled: Bool
+  rom_sizing: Bool
 end
 
 impl PciDeviceConfig
@@ -655,7 +691,14 @@ impl PciDeviceConfig
       bars: Array[PciBar].new,
       next_cap_ptr: 0x40_u8,
       last_cap_next_off: 0x34_u8,
-      msix_cap_off: 0_u8
+      msix_cap_off: 0_u8,
+      has_rom: false,
+      rom_base: 0_u64,
+      rom_committed_base: 0_u64,
+      rom_size: 0_u64,
+      rom_enabled: false,
+      rom_committed_enabled: false,
+      rom_sizing: false
     )
   end
 
@@ -678,6 +721,73 @@ impl PciDeviceConfig
   pub def add_bar!(bar: PciBar)
     @bars.push!(bar)
     sync_bar_to_config!(bar)
+  end
+
+  pub def set_expansion_rom!(rom_base: UInt64, rom_size: UInt64, enabled: Bool = false)
+    return if rom_size == 0_u64
+    norm_size = next_pow2_bar_size(rom_size)
+    align_mask = 0xFFFFFFFFFFFFFFFF_u64 - (norm_size - 1_u64)
+    aligned_base = rom_base & align_mask & 0xFFFFF800_u64
+    @has_rom = true
+    @rom_base = aligned_base
+    @rom_committed_base = aligned_base
+    @rom_size = norm_size
+    @rom_enabled = enabled
+    @rom_committed_enabled = enabled && mem_enabled?
+    @rom_sizing = false
+    sync_rom_to_config!
+  end
+
+  def sync_rom_to_config!
+    dw = read_rom_bar_dword
+    @config[0x30] = (dw & 0xFF_u32).to_u8
+    @config[0x31] = ((dw >> 8_u32) & 0xFF_u32).to_u8
+    @config[0x32] = ((dw >> 16_u32) & 0xFF_u32).to_u8
+    @config[0x33] = ((dw >> 24_u32) & 0xFF_u32).to_u8
+  end
+
+  def read_rom_bar_dword -> UInt32
+    return 0_u32 unless @has_rom
+    en_bit = if @rom_enabled then 1_u64 else 0_u64 end
+    if @rom_sizing
+      mask = (0xFFFFFFFF_u64 - (@rom_size - 1_u64)) & 0xFFFFF800_u64
+      (mask | en_bit).to_u32
+    else
+      ((@rom_base & 0xFFFFF800_u64) | en_bit).to_u32
+    end
+  end
+
+  def write_rom_bar_dword!(val: UInt32)
+    return unless @has_rom
+    @rom_enabled = (val & 1_u32) != 0_u32
+    if (val & 0xFFFFF800_u32) == 0xFFFFF800_u32
+      @rom_sizing = true
+    else
+      @rom_sizing = false
+      align_mask = 0xFFFFFFFFFFFFFFFF_u64 - (@rom_size - 1_u64)
+      @rom_base = val.to_u64 & align_mask & 0xFFFFF800_u64
+    end
+    sync_rom_to_config!
+  end
+
+  pub def has_rom_bar? -> Bool = @has_rom
+  pub def rom_bar_base -> UInt64 = @rom_base
+  pub def rom_bar_size -> UInt64 = @rom_size
+  pub def rom_bar_enabled? -> Bool = @has_rom && @rom_enabled
+
+  # Walks the PCI capability linked list starting at config[0x34] and returns true iff `cap_id` is present.
+  pub def has_cap?(cap_id: UInt8) -> Bool
+    return false if (@config[0x06] & 0x10_u8) == 0_u8
+    mut ptr = @config[0x34] & 0xFC_u8
+    mut steps = 0_u32
+    while ptr >= 0x40_u8 && steps < 48_u32
+      return true if @config[ptr.to_u64] == cap_id
+      nxt = @config[ptr.to_u64 + 1_u64] & 0xFC_u8
+      break if nxt == 0_u8 || nxt == ptr
+      ptr = nxt
+      steps += 1_u32
+    end
+    false
   end
 
   def sync_bar_to_config!(bar: PciBar)
@@ -1030,6 +1140,49 @@ impl PciDeviceConfig
     d
   end
 
+  # Helios Unified Virtual GPU PCI Device (RFC-0003 HYP-01..HYP-04):
+  # - VEN_4859 / DEV_0201 / SUBSYS_00014859 / REV_01 / Class 0x03/0x00/0x00 (or 0x03/0x02/0x00 bring-up)
+  # - BAR0: 16 MiB 32-bit prefetchable linear Bochs/GOP/BSOD framebuffer
+  # - BAR2: 64 KiB 32-bit non-prefetchable MMIO (0x0000 Bochs/EDID, 0x1000 MSI-X Table, 0x2000 PBA, 0x3000 KMD Regs)
+  # - BAR4+BAR5: 64-bit prefetchable SHM aperture (256 MiB..4 GiB inside ACPI _CRS 0x40_0000_0000+)
+  # - Expansion ROM BAR (0x30): HeliosGop.rom UEFI PE32+ GOP driver
+  # - MSI-X (0x11, 4 vectors) ONLY — strictly ZERO orphan PCIe Endpoint cap (0x10) on Root Bus 0!
+  pub def helios_gpu(
+    slot: UInt8,
+    bar0_fb_base: UInt64,
+    bar0_fb_size: UInt64,
+    bar2_mmio_base: UInt64,
+    bar4_shm_base: UInt64,
+    bar4_shm_size: UInt64,
+    irq: UInt8,
+    bus: UInt8 = 0_u8,
+    fn_num: UInt8 = 0_u8,
+    subclass: UInt8 = HELIOS_GPU_SUBCLASS_VGA,
+    rom_base: UInt64 = 0_u64,
+    rom_size: UInt64 = 0_u64
+  ) -> PciDeviceConfig
+    d = PciDeviceConfig.create(
+      bus, slot, fn_num, "helios-gpu",
+      HYPERION_VENDOR_ID, HYPERION_DEV_HELIOS_GPU,
+      HELIOS_GPU_CLASS_DISPLAY, subclass, HELIOS_GPU_PROGIF, HELIOS_GPU_REV_ID, 0x00_u8
+    )
+    d.set_subsystem!(HELIOS_GPU_SUBSYS_VENDOR, HELIOS_GPU_SUBSYS_DEVICE)
+    d.set_irq!(irq, 1_u8)
+    fb_sz = if bar0_fb_size == 0_u64 then HELIOS_GPU_BAR0_SIZE else bar0_fb_size end
+    d.add_bar!(PciBar.mmio32(0_u8, bar0_fb_base, fb_sz, true))
+    d.add_bar!(PciBar.mmio32(2_u8, bar2_mmio_base, HELIOS_GPU_BAR2_SIZE, false))
+    if bar4_shm_size > 0_u64
+      d.add_bar!(PciBar.mmio64(4_u8, bar4_shm_base, bar4_shm_size, true))
+    end
+    if rom_size > 0_u64
+      d.set_expansion_rom!(rom_base, rom_size, false)
+    end
+    # MSI-X capability ONLY (4 vectors, Table at BAR2+0x1000, PBA at BAR2+0x2000).
+    # NEVER attach PCIe cap 0x10 on Root Bus 0 (avoids Windows STATUS_DEVICE_ENUMERATION_ERROR 0xC0000366).
+    _ = d.add_msix_cap!(HELIOS_GPU_MSIX_VECTORS, 2_u8, 0x1000_u32, 2_u8, 0x2000_u32)
+    d
+  end
+
   # VirtIO 1.0 Modern Vsock PCI Device (1AF4:1053, SubSys 1AF4:1100, Linux vmw_vsock + Win viosock.sys).
   pub def virtio_vsock(
     slot: UInt8,
@@ -1091,6 +1244,49 @@ impl PciDeviceConfig
     d
   end
 
+  # Helios Unified Virtual GPU PCI Device (RFC-0003 HYP-01..HYP-04):
+  # - VEN_4859 / DEV_0201 / SUBSYS_00014859 / REV_01 / Class 0x03/0x00/0x00 (or 0x03/0x02/0x00 bring-up)
+  # - BAR0: 16 MiB 32-bit prefetchable linear Bochs/GOP/BSOD framebuffer
+  # - BAR2: 64 KiB 32-bit non-prefetchable MMIO (0x0000 Bochs/EDID, 0x1000 MSI-X Table, 0x2000 PBA, 0x3000 KMD Regs)
+  # - BAR4+BAR5: 64-bit prefetchable SHM aperture (256 MiB..4 GiB inside ACPI _CRS 0x40_0000_0000+)
+  # - Expansion ROM BAR (0x30): HeliosGop.rom UEFI PE32+ GOP driver
+  # - MSI-X (0x11, 4 vectors) ONLY — strictly ZERO orphan PCIe Endpoint cap (0x10) on Root Bus 0!
+  pub def helios_gpu(
+    slot: UInt8,
+    bar0_fb_base: UInt64,
+    bar0_fb_size: UInt64,
+    bar2_mmio_base: UInt64,
+    bar4_shm_base: UInt64,
+    bar4_shm_size: UInt64,
+    irq: UInt8,
+    bus: UInt8 = 0_u8,
+    fn_num: UInt8 = 0_u8,
+    subclass: UInt8 = HELIOS_GPU_SUBCLASS_VGA,
+    rom_base: UInt64 = 0_u64,
+    rom_size: UInt64 = 0_u64
+  ) -> PciDeviceConfig
+    d = PciDeviceConfig.create(
+      bus, slot, fn_num, "helios-gpu",
+      HYPERION_VENDOR_ID, HYPERION_DEV_HELIOS_GPU,
+      HELIOS_GPU_CLASS_DISPLAY, subclass, HELIOS_GPU_PROGIF, HELIOS_GPU_REV_ID, 0x00_u8
+    )
+    d.set_subsystem!(HELIOS_GPU_SUBSYS_VENDOR, HELIOS_GPU_SUBSYS_DEVICE)
+    d.set_irq!(irq, 1_u8)
+    fb_sz = if bar0_fb_size == 0_u64 then HELIOS_GPU_BAR0_SIZE else bar0_fb_size end
+    d.add_bar!(PciBar.mmio32(0_u8, bar0_fb_base, fb_sz, true))
+    d.add_bar!(PciBar.mmio32(2_u8, bar2_mmio_base, HELIOS_GPU_BAR2_SIZE, false))
+    if bar4_shm_size > 0_u64
+      d.add_bar!(PciBar.mmio64(4_u8, bar4_shm_base, bar4_shm_size, true))
+    end
+    if rom_size > 0_u64
+      d.set_expansion_rom!(rom_base, rom_size, false)
+    end
+    # MSI-X capability ONLY (4 vectors, Table at BAR2+0x1000, PBA at BAR2+0x2000).
+    # NEVER attach PCIe cap 0x10 on Root Bus 0 (avoids Windows STATUS_DEVICE_ENUMERATION_ERROR 0xC0000366).
+    _ = d.add_msix_cap!(HELIOS_GPU_MSIX_VECTORS, 2_u8, 0x1000_u32, 2_u8, 0x2000_u32)
+    d
+  end
+
   def read_bar_dword(bar_idx: UInt8) -> UInt32
     i = 0_u64
     while i < @bars.size
@@ -1110,6 +1306,11 @@ impl PciDeviceConfig
     if reg >= 0x10_u16 && reg < 0x28_u16
       bar_idx = ((reg - 0x10_u16) / 4_u16).to_u8
       dw = read_bar_dword(bar_idx)
+      shift = ((reg & 3_u16) * 8_u16).to_u32
+      return ((dw >> shift) & 0xFF_u32).to_u8
+    end
+    if reg >= 0x30_u16 && reg < 0x34_u16
+      dw = read_rom_bar_dword
       shift = ((reg & 3_u16) * 8_u16).to_u32
       return ((dw >> shift) & 0xFF_u32).to_u8
     end
@@ -1166,7 +1367,17 @@ impl PciDeviceConfig
     end
     return if reg >= 0x08_u16 && reg <= 0x0B_u16
     return if reg == 0x0E_u16
-    return if reg >= 0x2C_u16 && reg <= 0x37_u16
+    return if reg >= 0x2C_u16 && reg <= 0x2F_u16
+    if reg >= 0x30_u16 && reg <= 0x33_u16
+      return unless @has_rom
+      dw = read_rom_bar_dword
+      shift = ((reg & 3_u16) * 8_u16).to_u32
+      mask = (0xFF_u32 << shift) ^ 0xFFFFFFFF_u32
+      new_dw = (dw & mask) | (val.to_u32 << shift)
+      write_rom_bar_dword!(new_dw)
+      return
+    end
+    return if reg >= 0x34_u16 && reg <= 0x37_u16
     return if reg >= 0x3D_u16 && reg <= 0x3F_u16
 
     # MSI-X Message Control: Table Size (bits 10:0) is RO; Enable (bit 15) & Function Mask (bit 14) are RW
@@ -1202,6 +1413,10 @@ impl PciDeviceConfig
     if reg >= 0x10_u16 && reg < 0x28_u16 && (reg & 3_u16) == 0_u16
       bar_idx = ((reg - 0x10_u16) / 4_u16).to_u8
       write_bar_dword!(bar_idx, val)
+      return
+    end
+    if reg == 0x30_u16 && @has_rom
+      write_rom_bar_dword!(val)
       return
     end
     write_u8!(reg, (val & 0xFF_u32).to_u8)
@@ -1923,6 +2138,33 @@ impl PciBus
           ))
         end
         bi += 1_u64
+      end
+    end
+
+    # 3. Check for Expansion ROM BAR (0x30..0x33) relocation or enable/MSE transitions
+    if @devices[idx].has_rom && !@devices[idx].rom_sizing
+      rom_touched = (reg < 0x34_u16 && end_reg > 0x30_u32) || (reg < 0x06_u16 && end_reg > 0x04_u32 && old_mse != new_mse)
+      if rom_touched
+        cur_rom_base = @devices[idx].rom_base
+        prev_rom_base = @devices[idx].rom_committed_base
+        eff_rom_en = new_mse && @devices[idx].rom_enabled
+        prev_rom_en = @devices[idx].rom_committed_enabled
+        if cur_rom_base != prev_rom_base || eff_rom_en != prev_rom_en
+          @devices[idx].rom_committed_base = cur_rom_base
+          @devices[idx].rom_committed_enabled = eff_rom_en
+          @pending_bar_changes.push!(PciBarChange.new(
+            bus: bus_id,
+            dev_slot: dev_slot,
+            fn_num: fn_num,
+            bar_index: PCI_ROM_BAR_INDEX,
+            old_base: prev_rom_base,
+            new_base: cur_rom_base,
+            size: @devices[idx].rom_size,
+            is_64bit: false,
+            is_io: false,
+            mem_enabled: eff_rom_en
+          ))
+        end
       end
     end
   end

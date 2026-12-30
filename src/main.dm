@@ -969,6 +969,21 @@ def run_io_reactor!(
   if io_wake_efd >= 0_i32
     io_pset.register!(io_wake_efd, reactor.POLL_IN)
   end
+  mtx_box[0].lock!
+  hgpu_vsync_tfd = vm_box[0].helios_vsync_tfd
+  hgpu_fence_efd = vm_box[0].helios_fence_efd
+  hgpu_irq_lfd = vm_box[0].helios_irq_listen_fd
+  mtx_box[0].unlock!
+  if hgpu_vsync_tfd >= 0_i32
+    io_pset.register!(hgpu_vsync_tfd, reactor.POLL_IN)
+  end
+  if hgpu_fence_efd >= 0_i32
+    io_pset.register!(hgpu_fence_efd, reactor.POLL_IN)
+  end
+  if hgpu_irq_lfd >= 0_i32
+    io_pset.register!(hgpu_irq_lfd, reactor.POLL_IN)
+  end
+  has_poll_fds = io_wake_efd >= 0_i32 || hgpu_vsync_tfd >= 0_i32 || hgpu_fence_efd >= 0_i32 || hgpu_irq_lfd >= 0_i32
   while stop_box[0].load == 0
     # 1. Check SIGTERM / SIGINT flags
     if sys.check_flag?(sys.SIGTERM) || sys.check_flag?(sys.SIGINT)
@@ -1054,11 +1069,38 @@ def run_io_reactor!(
 
     ticks += 1_u64
     wait_ms = if audio_busy then 1_i32 else 4_i32 end
-    if io_wake_efd >= 0_i32
+    if has_poll_fds
       match io_pset.poll!(wait_ms)
         when Ok(evs)
-          if evs.size > 0_u64
-            _ = kvm_abi.eventfd_read(io_wake_efd)
+          mut vsync_fired = false
+          mut fence_fired = false
+          mut irq_cli = false
+          mut ei = 0_u64
+          while ei < evs.size
+            efd = evs[ei].fd
+            if efd == io_wake_efd
+              _ = kvm_abi.eventfd_read(io_wake_efd)
+            elsif efd == hgpu_vsync_tfd
+              vsync_fired = true
+            elsif efd == hgpu_fence_efd
+              fence_fired = true
+            elsif efd == hgpu_irq_lfd
+              irq_cli = true
+            end
+            ei += 1_u64
+          end
+          if vsync_fired || fence_fired || irq_cli
+            mtx_box[0].lock!
+            if vsync_fired
+              vm_box[0].handle_helios_vsync_tick!
+            end
+            if fence_fired
+              vm_box[0].handle_helios_fence_event!
+            end
+            if irq_cli
+              vm_box[0].accept_helios_irq_client!
+            end
+            mtx_box[0].unlock!
           end
         when Err(_)
           Clock.sleep_ms(1)
@@ -1408,6 +1450,32 @@ def cmd_run_spec(argv: Array[String]) -> Int32
   end
 
   cfg = spec.to_vm_config
+  if json.valid?(raw)
+    gdm = match json.get_str(raw, "gpuDriverMode")
+      when Some(v) then v
+      when None
+        match json.get_str(raw, "gpu_driver_mode")
+          when Some(v2) then v2
+          when None then "legacy".to_string
+        end
+    end
+    hisock = match json.get_str(raw, "heliosIrqSocketPath")
+      when Some(v) then v
+      when None
+        match json.get_str(raw, "helios_irq_socket_path")
+          when Some(v2) then v2
+          when None then "".to_string
+        end
+    end
+    hsub: UInt8 = match json.get_i64(raw, "heliosGpuSubclass")
+      when Some(v)
+        if v == 2 then pci.HELIOS_GPU_SUBCLASS_3D else pci.HELIOS_GPU_SUBCLASS_VGA end
+      when None then pci.HELIOS_GPU_SUBCLASS_VGA
+    end
+    if gdm == "helios-wddm"
+      cfg.with_gpu_driver_mode!(gdm, hisock, hsub)
+    end
+  end
   if !opts.ctl_sock_override.empty?
     cfg.ctl_socket_path = opts.ctl_sock_override.to_string
   end
@@ -1974,7 +2042,7 @@ def main -> Int32
     cmd_run_spec(argv)
   elsif sub == "probe"
     cmd_probe
-  elsif sub == "self-test"
+  elsif sub == "self-test" || sub == "--self-test"
     cmd_self_test
   elsif sub == "img"
     cmd_img(argv)
