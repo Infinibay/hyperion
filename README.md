@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Infinibay/hyperion/releases"><img src="https://img.shields.io/badge/Release-v0.1.2-10b981?style=flat-square" alt="Release v0.1.2" /></a>
+  <a href="https://github.com/Infinibay/hyperion/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-10b981?style=flat-square" alt="Release v0.2.1" /></a>
   <img src="https://img.shields.io/badge/Language-100%25%20Demantoid-06b6d4?style=flat-square" alt="100% Demantoid" />
-  <img src="https://img.shields.io/badge/dm%20verify-181%2F181%20Theorems-10b981?style=flat-square" alt="181 Verified Theorems" />
+  <img src="https://img.shields.io/badge/dm%20verify-137%2F137%20Theorems-10b981?style=flat-square" alt="137 Verified Theorems" />
   <img src="https://img.shields.io/badge/Modules%20Tested-52%2F52%20(100%25)-6366f1?style=flat-square" alt="52/52 Modules Tested" />
-  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.1.8-0284c7?style=flat-square" alt="Part of Infinibay" /></a>
+  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.2.1-0284c7?style=flat-square" alt="Part of Infinibay" /></a>
   <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-334155?style=flat-square" alt="License AGPL-3.0" />
 </p>
 
