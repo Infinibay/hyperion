@@ -387,6 +387,41 @@ describe "Hyperion Helios WDDM 2.x GPU (4859:0201)" do
               vm.handle_helios_fence_event!
               expect(vm.helios_gpu_devices[0].fence_irq_count).to_eq(2_u64)
 
+              # 4. Regression test: enable PCI MSI-X via ECAM, configure ONLY MSI-X Vector 0
+              # (leaving Vector 1 masked/unconfigured as Windows WDDM does with InterruptMessageNumber=0).
+              # Fence IRQs (Vector 1) MUST fall back to Vector 0 and actually inject an MSI!
+              hg_slot = vm.helios_gpu_devices[0].pci_slot
+              cap_ptr = (vm.handle_mmio_read!(0xE000_0000_u64 + pci.ecam_offset(0_u64, hg_slot.to_u64, 0_u64, 0x34_u64), 4_u32) & 0xFF_u64)
+              expect(cap_ptr > 0_u64).to_be_true
+              ecam_msix_ctrl = 0xE000_0000_u64 + pci.ecam_offset(0_u64, hg_slot.to_u64, 0_u64, cap_ptr + 2_u64)
+              vm.handle_mmio_write!(ecam_msix_ctrl, 2_u32, 0x8000_u64) # MSI-X Enable=1, Function Mask=0
+              expect(vm.pci_bus.device_msix_enabled?(0_u8, hg_slot, 0_u8)).to_be_true
+              expect(vm.pci_bus.device_msix_can_deliver?(0_u8, hg_slot, 0_u8)).to_be_true
+
+              _ = vm.handle_mmio_write!(bar2 + 0x1000_u64, 4_u32, 0xFEE0_0000_u64) # vec 0 addr_lo
+              _ = vm.handle_mmio_write!(bar2 + 0x1004_u64, 4_u32, 0_u64)           # vec 0 addr_hi
+              _ = vm.handle_mmio_write!(bar2 + 0x1008_u64, 4_u32, 0x41_u64)        # vec 0 data
+              _ = vm.handle_mmio_write!(bar2 + 0x100C_u64, 4_u32, 0_u64)           # vec 0 unmasked
+              _ = vm.handle_mmio_write!(bar2 + 0x101C_u64, 4_u32, 1_u64)           # vec 1 masked
+              irqs_before = vm.stats.irqs_injected
+              _ = kvm_abi.eventfd_signal(rx.helios_fence_efd)
+              vm.handle_helios_fence_event!
+              expect(vm.helios_gpu_devices[0].fence_irq_count).to_eq(3_u64)
+              expect(vm.stats.irqs_injected).to_eq(irqs_before + 1_u64)
+              expect(vm.helios_gpu_devices[0].msix_table.pending?(1_u16)).to_be_false
+
+              # 5. Regression test: if a Fence IRQ (Vector 1) arrives while Vector 0 is masked,
+              # it is latched in PBA pending; unmasking Vector 0 MUST flush Vector 1 via Vector 0!
+              _ = vm.handle_mmio_write!(bar2 + 0x100C_u64, 4_u32, 1_u64)           # mask vec 0
+              irqs_masked = vm.stats.irqs_injected
+              _ = kvm_abi.eventfd_signal(rx.helios_fence_efd)
+              vm.handle_helios_fence_event!
+              expect(vm.stats.irqs_injected).to_eq(irqs_masked)
+              expect(vm.helios_gpu_devices[0].msix_table.pending?(1_u16)).to_be_true
+              _ = vm.handle_mmio_write!(bar2 + 0x100C_u64, 4_u32, 0_u64)           # unmask vec 0 -> flushes vec 1!
+              expect(vm.stats.irqs_injected).to_eq(irqs_masked + 1_u64)
+              expect(vm.helios_gpu_devices[0].msix_table.pending?(1_u16)).to_be_false
+
               _ = kvm_abi.close_fd(rx.kmd_doorbell_efd)
               _ = kvm_abi.close_fd(rx.present_doorbell_efd)
               _ = kvm_abi.close_fd(rx.helios_fence_efd)

@@ -2518,14 +2518,30 @@ impl VirtualMachine
     irq_line = @helios_gpu_devices[0].irq_line
     if @pci_bus.device_msix_enabled?(0_u8, pci_slot, 0_u8)
       return if vector >= pci.HELIOS_GPU_MSIX_VECTORS
-      if @pci_bus.device_msix_can_deliver?(0_u8, pci_slot, 0_u8) && !@helios_gpu_devices[0].msix_table.vector_masked?(vector)
-        match @helios_gpu_devices[0].msix_table.entry_at(vector)
+      # Windows WDDM with DXGK_DRIVERCAPS.InterruptMessageNumber = 0 may only program/unmask
+      # MSI-X Vector 0 while leaving Vectors 1..3 unconfigured/masked; fall back to Vector 0
+      # so BAR2 REG_IRQ_STATUS bits (Fence/Resize/AsyncErr) are always delivered cleanly.
+      mut eff_vec = vector
+      if eff_vec > 0_u16
+        vec_ready = !@helios_gpu_devices[0].msix_table.vector_masked?(eff_vec) && match @helios_gpu_devices[0].msix_table.entry_at(eff_vec)
+          when Some(e) then e.configured?
+          when None then false
+        end
+        if !vec_ready
+          eff_vec = 0_u16
+        end
+      end
+      if @pci_bus.device_msix_can_deliver?(0_u8, pci_slot, 0_u8) && !@helios_gpu_devices[0].msix_table.vector_masked?(eff_vec)
+        match @helios_gpu_devices[0].msix_table.entry_at(eff_vec)
           when Some(ent)
             if ent.configured?
               _ = @vm.signal_msi(ent.addr_lo, ent.addr_hi, ent.data)
               @helios_gpu_devices[0].msix_table.clear_pending!(vector)
+              @helios_gpu_devices[0].msix_table.clear_pending!(eff_vec)
               @stats.irqs_injected += 1_u64
-              @debug.record_irq!("helios-gpu", vector.to_u64)
+              @debug.record_irq!("helios-gpu", eff_vec.to_u64)
+            else
+              @helios_gpu_devices[0].msix_table.set_pending!(vector)
             end
           when None then nil
         end
@@ -2541,9 +2557,11 @@ impl VirtualMachine
     return if !@has_helios_gpu || @helios_gpu_devices.size == 0_u64
     pci_slot = @helios_gpu_devices[0].pci_slot
     return unless @pci_bus.device_msix_can_deliver?(0_u8, pci_slot, 0_u8)
+    v0_unmasked = !@helios_gpu_devices[0].msix_table.vector_masked?(0_u16)
     mut v = 0_u16
     while v < pci.HELIOS_GPU_MSIX_VECTORS
-      if @helios_gpu_devices[0].msix_table.pending?(v) && !@helios_gpu_devices[0].msix_table.vector_masked?(v)
+      if @helios_gpu_devices[0].msix_table.pending?(v) &&
+         (!@helios_gpu_devices[0].msix_table.vector_masked?(v) || (v > 0_u16 && v0_unmasked))
         deliver_helios_gpu_irq!(v)
       end
       v += 1_u16
