@@ -12,6 +12,7 @@ import std.io.path as fspath
 import std.os.sys
 import kvm_abi
 import debug_trace
+import pci
 import vmm
 import net_firewall
 import net_pipeline
@@ -24,6 +25,14 @@ import devices
 
 pub const HYPERIONCTL_PROTOCOL: StrView = "hyperionctl/1.0"
 pub const HYPERION_VERSION: StrView = "0.2.0"
+pub const HYPERIONCTL_MAX_LINE_BYTES: UInt64 = 262_144_u64
+
+# Formally verified HyperionCtl NDJSON line-buffer bound check (prevents unbounded OOM)
+pub verified total def hyperionctl_line_len_valid?(byte_len: UInt64) -> res: Bool
+  ensures res == (byte_len <= 262_144)
+
+  byte_len <= 262_144_u64
+end
 
 # ============================================================================
 # Formally Verified Sizing & Clamping Kernels (`dm verify`)
@@ -403,6 +412,8 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       jb.kv_bool!("tpm_enabled", vm.config.enable_tpm)
       jb.kv_bool!("hyperv_enabled", vm.config.hyperv.enabled)
       jb.kv_bool!("secure_boot", vm.config.secure_boot)
+      jb.kv_str!("gpu_driver_mode", vm.config.gpu_driver_mode)
+      jb.kv_bool!("helios_gpu", vm.has_helios_gpu)
       HyperionCtlResponse.success(req.id, jb.finish_object!)
 
     when HyperionCtlCommand::VmVcpus
@@ -697,6 +708,17 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
 
     when HyperionCtlCommand::VmShmInfo
       arr = json.JsonArrayBuilder.new
+      if vm.has_helios_gpu && vm.helios_gpu_devices.size > 0_u64 && vm.helios_gpu_devices[0].bar4_size > 0_u64
+        hg = vm.helios_gpu_devices[0]
+        sb = json.JsonBuilder.object
+        sb.kv_str!("id", "helios-gpu-bar4")
+        sb.kv_str!("path", hg.shm_path)
+        sb.kv_i64!("ctrl_gpa", hg.bar2_gpa.to_int)
+        sb.kv_i64!("shm_gpa", hg.bar4_gpa.to_int)
+        sb.kv_i64!("size_bytes", hg.bar4_size.to_int)
+        sb.kv_bool!("mapped", hg.shm_mapped)
+        arr.push_raw!(sb.finish_object!)
+      end
       i = 0_u64
       while i < vm.shm_devices.size
         dev = vm.shm_devices[i]
@@ -713,6 +735,10 @@ pub def dispatch_hyperionctl!(mut vm: vmm.VirtualMachine, req: HyperionCtlReques
       end
       jb = json.JsonBuilder.object
       jb.kv_raw!("shm_devices", arr.finish!)
+      jb.kv_str!("gpu_driver_mode", vm.config.gpu_driver_mode)
+      if vm.has_helios_gpu && vm.helios_gpu_devices.size > 0_u64
+        jb.kv_str!("helios_irq_sock_path", vm.helios_gpu_devices[0].irq_sock_path)
+      end
       jb.kv_i64!("vsock_cid", vm.config.vsock_cid.to_int)
       jb.kv_bool!("vsock_present", vm.vsock_devices.size > 0_u64)
       HyperionCtlResponse.success(req.id, jb.finish_object!)
@@ -1027,10 +1053,14 @@ impl HyperionCtlServer
       match kvm_abi.fd_read_nonblock(cfd, 4096_u64)
         when Ok(chunk)
           if chunk.size > 0_u64
-            mut sb = String.new
-            sb << buf
-            sb << bytes_to_string(chunk)
-            buf = sb
+            if !hyperionctl_line_len_valid?(buf.size + chunk.size)
+              alive = false
+            else
+              mut sb = String.new
+              sb << buf
+              sb << bytes_to_string(chunk)
+              buf = sb
+            end
           end
         when Err(_)
           alive = false
@@ -1326,6 +1356,9 @@ pub struct VmSpec
   fb_width: UInt32
   fb_height: UInt32
   fb_shm_path: String
+  gpu_driver_mode: String
+  helios_irq_socket_path: String
+  helios_gpu_subclass: UInt8
   ctl_socket_path: String
   pidfile_path: String
   enable_hyperbus: Bool
@@ -1446,6 +1479,9 @@ impl VmSpec
       fb_width: 1280_u32,
       fb_height: 720_u32,
       fb_shm_path: "".to_string,
+      gpu_driver_mode: "legacy".to_string,
+      helios_irq_socket_path: "".to_string,
+      helios_gpu_subclass: pci.HELIOS_GPU_SUBCLASS_VGA,
       ctl_socket_path: "".to_string,
       pidfile_path: "".to_string,
       enable_hyperbus: false,
@@ -1534,6 +1570,9 @@ impl VmSpec
     cfg.with_cpu_pinning!(take pin_copy)
 
     cfg.with_display!(@fb_width, @fb_height, @fb_shm_path)
+    if @gpu_driver_mode == "helios-wddm"
+      cfg.with_gpu_driver_mode!(@gpu_driver_mode, @helios_irq_socket_path, @helios_gpu_subclass)
+    end
     cfg.ctl_socket_path = @ctl_socket_path.to_string
     cfg.pidfile_path = @pidfile_path.to_string
 
@@ -1701,6 +1740,13 @@ impl VmSpec
     disp.kv_i64!("height", @fb_height.to_int)
     disp.kv_str!("fbShmPath", @fb_shm_path)
     jb.kv_raw!("display", disp.finish_object!)
+    jb.kv_str!("gpuDriverMode", @gpu_driver_mode)
+    if !@helios_irq_socket_path.empty?
+      jb.kv_str!("heliosIrqSocketPath", @helios_irq_socket_path)
+    end
+    if @helios_gpu_subclass != pci.HELIOS_GPU_SUBCLASS_VGA
+      jb.kv_i64!("heliosGpuSubclass", @helios_gpu_subclass.to_int)
+    end
 
     shm_arr = json.JsonArrayBuilder.new
     hi = 0_u64
@@ -1819,6 +1865,21 @@ impl VmSpec
     end
     if v = json.get_bool(raw, "sandbox")
       spec.sandbox = v
+    end
+    if v = json.get_str(raw, "gpuDriverMode")
+      spec.gpu_driver_mode = if v == "helios-wddm" then "helios-wddm".to_string else "legacy".to_string end
+    elsif v = json.get_str(raw, "gpu_driver_mode")
+      spec.gpu_driver_mode = if v == "helios-wddm" then "helios-wddm".to_string else "legacy".to_string end
+    end
+    if v = json.get_str(raw, "heliosIrqSocketPath")
+      spec.helios_irq_socket_path = v
+    elsif v = json.get_str(raw, "helios_irq_socket_path")
+      spec.helios_irq_socket_path = v
+    end
+    if v = json.get_i64(raw, "heliosGpuSubclass")
+      spec.helios_gpu_subclass = if v == 2 then pci.HELIOS_GPU_SUBCLASS_3D else pci.HELIOS_GPU_SUBCLASS_VGA end
+    elsif v = json.get_i64(raw, "helios_gpu_subclass")
+      spec.helios_gpu_subclass = if v == 2 then pci.HELIOS_GPU_SUBCLASS_3D else pci.HELIOS_GPU_SUBCLASS_VGA end
     end
     if v = json.get_str(raw, "ctlSocketPath")
       spec.ctl_socket_path = v

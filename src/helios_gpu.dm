@@ -869,7 +869,6 @@ impl HeliosGpuDevice
 
   # BAR2 + 0x3000..0x3FFF Helios KMD MMIO write handler
   pub def kmd_mmio_write!(offset: UInt64, len: UInt32, val: UInt64)
-    _ = len
     v32 = (val & 0xFFFFFFFF_u64).to_u32
     if offset == REG_IRQ_STATUS
       @irq_status = helios_irq_rw1c_clear(@irq_status & HELIOS_IRQ_ALL_MASK, v32)
@@ -878,7 +877,8 @@ impl HeliosGpuDevice
     elsif offset == REG_VSYNC_ENABLE
       set_vsync_enabled!((v32 & 1_u32) != 0_u32)
     elsif offset == REG_VSYNC_PERIOD_NS
-      set_vsync_period_ns!(val & 0xFFFFFFFF_u64)
+      period_val = if len == 8_u32 then val else (val & 0xFFFFFFFF_u64) end
+      set_vsync_period_ns!(period_val)
     elsif offset == REG_KMD_DOORBELL
       @kmd_doorbell_count += 1_u64
       if @kmd_doorbell_efd >= 0_i32

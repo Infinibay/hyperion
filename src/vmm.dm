@@ -3070,7 +3070,7 @@ impl VirtualMachine
         Ok(false)
 
       when VcpuExit::SystemEvent
-        ev_type = kvm_abi.kvm_run_system_event_type(@vcpus[0].run_ptr)
+        ev_type = kvm_abi.kvm_run_system_event_type(@vcpus[vcpu_idx].run_ptr)
         if ev_type == kvm_abi.KVM_SYSTEM_EVENT_SHUTDOWN
           @stats.exits_shutdown += 1_u64
           @state = VmRunState::PowerOff
@@ -3619,7 +3619,12 @@ impl VirtualMachine
       width: h.width,
       height: h.height,
       stride: h.stride,
-      pixel_format: h.pixel_format
+      pixel_format: h.pixel_format,
+      full_sync_remaining: 2_u32,
+      prev_dirty_x: 0_u32,
+      prev_dirty_y: 0_u32,
+      prev_dirty_w: 0_u32,
+      prev_dirty_h: 0_u32
     )
     @hfb0_devices[0].base = Ffi.null
     @hfb0_devices[0].fd = -1_i32
@@ -3649,7 +3654,12 @@ impl VirtualMachine
       width: h.width,
       height: h.height,
       stride: h.stride,
-      pixel_format: h.pixel_format
+      pixel_format: h.pixel_format,
+      full_sync_remaining: 2_u32,
+      prev_dirty_x: 0_u32,
+      prev_dirty_y: 0_u32,
+      prev_dirty_w: 0_u32,
+      prev_dirty_h: 0_u32
     )
     src_box[0].base = Ffi.null
     src_box[0].fd = -1_i32
@@ -3720,6 +3730,11 @@ impl VirtualMachine
     while bi < @blk_devices.size
       @blk_devices[bi].close!
       bi += 1_u64
+    end
+    ni = 0_u64
+    while ni < @net_devices.size
+      @net_devices[ni].close!
+      ni += 1_u64
     end
     if @vsock_devices.size > 0_u64
       if @vsock_ioeventfd_bound

@@ -44,7 +44,8 @@ pub const TRACE_DEV_MMIO: UInt16 = 19_u16
 pub const TRACE_DEV_XHCI: UInt16 = 20_u16
 pub const TRACE_DEV_NVME: UInt16 = 21_u16
 pub const TRACE_DEV_PCI: UInt16 = 22_u16
-pub const TRACE_DEV_OTHER: UInt16 = 23_u16
+pub const TRACE_DEV_HELIOS_GPU: UInt16 = 23_u16
+pub const TRACE_DEV_OTHER: UInt16 = 24_u16
 
 # Sanitized numeric trace op kinds
 pub const TRACE_OP_NONE: UInt16 = 0_u16
@@ -116,12 +117,14 @@ pub def trace_dev_name_to_id(dev: StrView) -> UInt16
     TRACE_DEV_VIRTIO_CHANNEL
   elsif dev == "mmio"
     TRACE_DEV_MMIO
-  elsif dev == "xhci"
+  elsif dev == "xhci" || dev == "qemu-xhci" || dev == "xhci-msix"
     TRACE_DEV_XHCI
   elsif dev == "nvme"
     TRACE_DEV_NVME
   elsif dev == "pci"
     TRACE_DEV_PCI
+  elsif dev.starts_with?("helios-")
+    TRACE_DEV_HELIOS_GPU
   else
     TRACE_DEV_OTHER
   end
@@ -174,6 +177,8 @@ pub def trace_dev_id_to_name(dev_id: UInt16) -> StrView
     "nvme"
   elsif dev_id == TRACE_DEV_PCI
     "pci"
+  elsif dev_id == TRACE_DEV_HELIOS_GPU
+    "helios-gpu"
   else
     "other"
   end

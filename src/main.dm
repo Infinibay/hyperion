@@ -1450,32 +1450,6 @@ def cmd_run_spec(argv: Array[String]) -> Int32
   end
 
   cfg = spec.to_vm_config
-  if json.valid?(raw)
-    gdm = match json.get_str(raw, "gpuDriverMode")
-      when Some(v) then v
-      when None
-        match json.get_str(raw, "gpu_driver_mode")
-          when Some(v2) then v2
-          when None then "legacy".to_string
-        end
-    end
-    hisock = match json.get_str(raw, "heliosIrqSocketPath")
-      when Some(v) then v
-      when None
-        match json.get_str(raw, "helios_irq_socket_path")
-          when Some(v2) then v2
-          when None then "".to_string
-        end
-    end
-    hsub: UInt8 = match json.get_i64(raw, "heliosGpuSubclass")
-      when Some(v)
-        if v == 2 then pci.HELIOS_GPU_SUBCLASS_3D else pci.HELIOS_GPU_SUBCLASS_VGA end
-      when None then pci.HELIOS_GPU_SUBCLASS_VGA
-    end
-    if gdm == "helios-wddm"
-      cfg.with_gpu_driver_mode!(gdm, hisock, hsub)
-    end
-  end
   if !opts.ctl_sock_override.empty?
     cfg.ctl_socket_path = opts.ctl_sock_override.to_string
   end
@@ -1640,6 +1614,8 @@ def cmd_run_spec(argv: Array[String]) -> Int32
     sb.add_device_profile!(jailer.DeviceCapability::KvmCore)
     sb.add_device_profile!(jailer.DeviceCapability::VirtioBlk)
     sb.add_device_profile!(jailer.DeviceCapability::VirtioNet)
+    sb.add_device_profile!(jailer.DeviceCapability::VirtioGpu)
+    sb.add_device_profile!(jailer.DeviceCapability::VirtioVsock)
     sb.add_device_profile!(jailer.DeviceCapability::SerialConsole)
     sb.add_device_profile!(jailer.DeviceCapability::TpmCrb)
     sb.add_device_profile!(jailer.DeviceCapability::VmmRuntime)
@@ -1649,10 +1625,24 @@ def cmd_run_spec(argv: Array[String]) -> Int32
           when Ok(_) then nil
           when Err(e)
             eputs("hyperion run --sandbox: seccomp apply failed: #{e}")
+            if ctl_box.size > 0_u64
+              ctl_box[0].close!
+            end
+            vm.shutdown_cleanup!
+            if !pid_path.empty?
+              _ = fs.remove_file(pid_path)
+            end
             return 1_i32
         end
       when Err(e)
         eputs("hyperion run --sandbox: seccomp build failed: #{e}")
+        if ctl_box.size > 0_u64
+          ctl_box[0].close!
+        end
+        vm.shutdown_cleanup!
+        if !pid_path.empty?
+          _ = fs.remove_file(pid_path)
+        end
         return 1_i32
     end
   end

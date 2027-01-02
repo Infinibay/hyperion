@@ -919,8 +919,6 @@ impl BlockImage
     kvm_abi.fsync_fd(@layers[0].fd) >= 0_i32
   end
 
-  pub def is_hdi? -> Bool = @hdi_mode
-
   # Returns raw FD for direct lock-free pread/pwrite outside global VM mutex (Tier-1 HDI & Raw images).
   pub def direct_io_fd -> Int32
     return -1_i32 unless open?

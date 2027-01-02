@@ -1244,49 +1244,6 @@ impl PciDeviceConfig
     d
   end
 
-  # Helios Unified Virtual GPU PCI Device (RFC-0003 HYP-01..HYP-04):
-  # - VEN_4859 / DEV_0201 / SUBSYS_00014859 / REV_01 / Class 0x03/0x00/0x00 (or 0x03/0x02/0x00 bring-up)
-  # - BAR0: 16 MiB 32-bit prefetchable linear Bochs/GOP/BSOD framebuffer
-  # - BAR2: 64 KiB 32-bit non-prefetchable MMIO (0x0000 Bochs/EDID, 0x1000 MSI-X Table, 0x2000 PBA, 0x3000 KMD Regs)
-  # - BAR4+BAR5: 64-bit prefetchable SHM aperture (256 MiB..4 GiB inside ACPI _CRS 0x40_0000_0000+)
-  # - Expansion ROM BAR (0x30): HeliosGop.rom UEFI PE32+ GOP driver
-  # - MSI-X (0x11, 4 vectors) ONLY — strictly ZERO orphan PCIe Endpoint cap (0x10) on Root Bus 0!
-  pub def helios_gpu(
-    slot: UInt8,
-    bar0_fb_base: UInt64,
-    bar0_fb_size: UInt64,
-    bar2_mmio_base: UInt64,
-    bar4_shm_base: UInt64,
-    bar4_shm_size: UInt64,
-    irq: UInt8,
-    bus: UInt8 = 0_u8,
-    fn_num: UInt8 = 0_u8,
-    subclass: UInt8 = HELIOS_GPU_SUBCLASS_VGA,
-    rom_base: UInt64 = 0_u64,
-    rom_size: UInt64 = 0_u64
-  ) -> PciDeviceConfig
-    d = PciDeviceConfig.create(
-      bus, slot, fn_num, "helios-gpu",
-      HYPERION_VENDOR_ID, HYPERION_DEV_HELIOS_GPU,
-      HELIOS_GPU_CLASS_DISPLAY, subclass, HELIOS_GPU_PROGIF, HELIOS_GPU_REV_ID, 0x00_u8
-    )
-    d.set_subsystem!(HELIOS_GPU_SUBSYS_VENDOR, HELIOS_GPU_SUBSYS_DEVICE)
-    d.set_irq!(irq, 1_u8)
-    fb_sz = if bar0_fb_size == 0_u64 then HELIOS_GPU_BAR0_SIZE else bar0_fb_size end
-    d.add_bar!(PciBar.mmio32(0_u8, bar0_fb_base, fb_sz, true))
-    d.add_bar!(PciBar.mmio32(2_u8, bar2_mmio_base, HELIOS_GPU_BAR2_SIZE, false))
-    if bar4_shm_size > 0_u64
-      d.add_bar!(PciBar.mmio64(4_u8, bar4_shm_base, bar4_shm_size, true))
-    end
-    if rom_size > 0_u64
-      d.set_expansion_rom!(rom_base, rom_size, false)
-    end
-    # MSI-X capability ONLY (4 vectors, Table at BAR2+0x1000, PBA at BAR2+0x2000).
-    # NEVER attach PCIe cap 0x10 on Root Bus 0 (avoids Windows STATUS_DEVICE_ENUMERATION_ERROR 0xC0000366).
-    _ = d.add_msix_cap!(HELIOS_GPU_MSIX_VECTORS, 2_u8, 0x1000_u32, 2_u8, 0x2000_u32)
-    d
-  end
-
   def read_bar_dword(bar_idx: UInt8) -> UInt32
     i = 0_u64
     while i < @bars.size
@@ -1355,7 +1312,7 @@ impl PciDeviceConfig
     # - 0x08..0x0B: Revision ID / Prog IF / Subclass / Class Code
     # - 0x0E:       Header Type
     # - 0x2C..0x2F: Subsystem Vendor ID / Subsystem ID
-    # - 0x30..0x33: Expansion ROM BAR (unimplemented, reads 0)
+    # - 0x30..0x33: Expansion ROM BAR (writable iff @has_rom, else reads 0)
     # - 0x34..0x37: Capabilities Pointer + Reserved
     # - 0x3D..0x3F: Interrupt Pin / Min_Gnt / Max_Lat
     return if reg < 0x04_u16

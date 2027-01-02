@@ -5,19 +5,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Infinibay/hyperion/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-10b981?style=flat-square" alt="Release v0.2.1" /></a>
+  <a href="https://github.com/Infinibay/hyperion/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/Release-v0.2.2-10b981?style=flat-square" alt="Release v0.2.2" /></a>
   <img src="https://img.shields.io/badge/Language-100%25%20Demantoid-06b6d4?style=flat-square" alt="100% Demantoid" />
-  <img src="https://img.shields.io/badge/dm%20verify-137%2F137%20Theorems-10b981?style=flat-square" alt="137 Verified Theorems" />
-  <img src="https://img.shields.io/badge/Modules%20Tested-52%2F52%20(100%25)-6366f1?style=flat-square" alt="52/52 Modules Tested" />
-  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.2.1-0284c7?style=flat-square" alt="Part of Infinibay" /></a>
+  <img src="https://img.shields.io/badge/dm%20verify-1348%2F1348%20Theorems-10b981?style=flat-square" alt="1348 Verified Theorems" />
+  <img src="https://img.shields.io/badge/Test%20Suites-36%2F36%20(100%25)-6366f1?style=flat-square" alt="36/36 Test Suites" />
+  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.2.2-0284c7?style=flat-square" alt="Part of Infinibay" /></a>
   <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-334155?style=flat-square" alt="License AGPL-3.0" />
 </p>
 
 # Hyperion — 100% Pure Demantoid Linux KVM Virtualization Library & VMM
 
-> **100% Pure Demantoid (`.dm` files only) · ZERO Custom C Files · Standalone Generic Linux KVM VMM · Formally Verified Contracts (`dm verify`) · Full 52-Module Test Suite (`dm run`)**
+> **100% Pure Demantoid (`.dm` files only) · ZERO Custom C Files · Standalone Generic Linux KVM VMM · Formally Verified Contracts (`dm verify` + `specs.lock`) · Full 54-Module Architecture**
 
-Hyperion is a standalone, general-purpose Linux KVM virtualization library and Virtual Machine Monitor (VMM) written 100% in **Demantoid** — with zero custom C source files, zero QEMU/libvirt runtime dependencies, and **181 formally verified contracts** (`verified total def`) proved by the native pure-Rust Demantoid verifier.
+Hyperion is a standalone, general-purpose Linux KVM virtualization library and Virtual Machine Monitor (VMM) written 100% in **Demantoid** — with zero custom C source files, zero QEMU/libvirt runtime dependencies, and **1,348 formally verified theorems** (`verified total def`, pinned in [`specs.lock`](specs.lock)) proved by the native pure-Rust Demantoid verifier.
+
+See **[RFC-0004: Hyperion VMM Architecture, Device ABI & Control Protocol](docs/RFC-0004-HYPERION-VMM-ARCHITECTURE.md)** for the full normative specification (GPA/PCIe/ACPI map, unified Helios WDDM 2.x Virtual GPU `4859:0201`, `HIRQ` `SCM_RIGHTS` bridge, `HFB0`, `HAU0`, `hyperionctl/1.0`, concurrency invariants, and verification gates).
 
 It boots unmodified UEFI & direct-kernel operating systems (Linux, Windows 11 with Secure Boot + TPM 2.0 + Hyper-V enlightenments, confidential SEV-SNP/TDX workloads, and multi-architecture ARM64/RISC-V guests) via composable hardware configuration or generic JSON specs (`hyperion run --spec <spec.json>`), controlled over a multi-client NDJSON Unix domain socket protocol (`hyperionctl/1.0` & transactional `HyperionCtl v2`).
 
@@ -37,7 +39,12 @@ flowchart LR
 
 ```
 hyperion/
-├── demantoid.toml                # Demantoid package manifest
+├── demantoid.toml                # Demantoid package manifest (verify_gate + per-module [capabilities])
+├── specs.lock                    # Cryptographic SHA-256 lock of all 1,348 verified theorems
+├── docs/
+│   ├── RFC-0004-HYPERION-VMM-ARCHITECTURE.md # Normative VMM, PCI 4859:0201, HFB0/HAU0 & HyperionCtl spec
+│   ├── BENCHMARKS.md             # Bare-metal vs Hyperion KVM/HDI/Helios benchmarks
+│   └── ROADMAP_DECISIONS.md      # Architectural decisions & roadmap records
 ├── src/
 │   ├── # --- Core KVM VMM Engine ---
 │   ├── kvm_abi.dm                # Pure-Demantoid Linux KVM/TAP/Vhost/VFIO/POSIX syscall ABI (libc only)
@@ -56,14 +63,19 @@ hyperion/
 │   ├── devices.dm                # 16550A UART, UTC CMOS RTC, PS/2 i8042, ACPI PM S5, BootInfoPort, HyperionDeviceBus
 │   ├── tpm.dm                    # TPM 2.0 CRB (0xFED4_0000) built-in command engine & swtpm SCM_RIGHTS socket bridge
 │   ├── fb_shm.dm                 # Double-buffered HFB0 shared-memory scanout & Bochs-VBE/VGA linear VRAM display
-│   ├── hda.dm                    # Intel HDA audio controller & DMA ring
+│   ├── helios_gpu.dm             # Unified Helios WDDM 2.x Virtual GPU (4859:0201), GOP ROM, VSync timerfd, ioeventfd, HIRQ
+│   ├── hda.dm                    # Intel ICH9 HDA audio controller (8086:293E) & HAU0 duplex SHM ring
+│   ├── usbredir.dm               # Native usbredir 0.7 AF_UNIX bridge (4 virtual USB slots)
+│   ├── debug_trace.dm            # Live hardware I/O & PCI/IRQ forensic ring tracer
 │   ├── vhost.dm                  # Kernel vhost-vsock & vhost-net backend + VirtioVsockPci (1AF4:1053)
 │   ├── virtio.dm                 # Dual-slot Split Virtqueue DMA + VirtIO 1.2 (Blk, Net, Channel, Rng, Input, Balloon, Gpu2d)
 │   ├── boot.dm                   # Linux x86-64 bzImage Boot Protocol v2.15 + UEFI/OVMF PFlash01 Loader
 │   ├── vmm.dm                    # Composable VmConfig, VirtualMachine engine, dynamic BAR/IRQ/SMP runtime & KVM self-tests
 │   ├── control.dm                # Native NDJSON control plane (`hyperionctl/1.0`) & generic JSON `VmSpec` Schema v1
-│   ├── # --- Stage 1 Subsystems (21 Modules, 56 Features) ---
-│   ├── hyperbus.dm               # BUS-01,03,04,05: 3-Plane PCIe Fabric, Capability Mounts, Computer-Use DX, Introspection
+│   ├── # --- Stage 1 Subsystems (23 Modules) ---
+│   ├── hyperbus.dm               # BUS-01,03,04,05: 3-Plane PCIe Fabric (4859:0300), Capability Mounts, Computer-Use DX, Introspection
+│   ├── hypernet.dm               # Native custom PCIe NIC (4859:0400) with 16B SPSC slab rings
+│   ├── net_pipeline.dm           # Transport-agnostic VM network pipeline (anti-spoof, DHCP, conntrack, firewall, QoS)
 │   ├── secret_broker.dm          # BUS-02: Host-Anchored Zero-Disk Secret & Identity Broker (Ed25519 blind-sign, OIDC/mTLS)
 │   ├── snapshot.dm               # LIFE-01,03,04,06: vm.fork() CoW Branching, GPU Suspend/Resume, Snapshots, ACPI S3/S4 & Watchdog
 │   ├── migration.dm              # LIFE-02,05: Hitless VMM Live-Upgrade (<5ms) & Pre/Post-Copy Live Migration
@@ -146,21 +158,20 @@ Measured live on AMD Threadripper PRO 3975WX + NVIDIA RTX A5000 comparing bare-m
 ## Building, Verifying & Testing
 
 ```bash
-# Typecheck the full integrated VMM (all core + 25 Stage-1/Stage-2 modules)
+# Typecheck the full integrated VMM (all 54 modules)
 dm check src/main.dm
 
-# Formally verify all verified modules (zero external solvers)
-for f in $(grep -l "verified total def" src/*.dm); do dm verify "$f"; done
+# Formally verify all modules, audit specs for non-vacuity, and verify specs.lock
+dm verify --all-modules --audit-specs --check-lock specs.lock src/main.dm
 
-# Audit TCB boundaries (standard libc / dm_rt only — zero custom C)
-dm audit src/main.dm
+# Audit TCB boundaries and per-module capability declarations (zero custom C)
+dm audit src/main.dm --check-caps
 
-# Run all RSpec BDD suites (`describe`/`context`/`it`/`expect`/`factory`/`mock`)
-dm test spec/
-
-# Run core VMM unit tests & live `/dev/kvm` integration tests
+# Run all RSpec BDD & integration test suites (36 suites)
 dm test hyperion_unit_test.dm
 dm test hyperion_kvm_test.dm
+dm test spec/
+dm test tests/
 
 # Build native binary (-O3, full LTO)
 dm build -O3 src/main.dm -o build/hyperion

@@ -22,6 +22,9 @@ import src.acpi as acpi
 import src.helios_gpu as hgpu
 import src.jailer as jailer
 import src.vmm as vmm
+import src.control as control
+import src.fb_shm as fb_shm
+import src.debug_trace as debug_trace
 
 def create_temp_shm(path: StrView, size_bytes: Int64) -> Bool
   fd = kvm_abi.open_create_rw(path, 0x180_u32)
@@ -456,6 +459,148 @@ describe "Hyperion Helios WDDM 2.x GPU (4859:0201)" do
       expect(seccomp_has_syscall?(sb_gpu, jailer.SYS_TIMERFD_SETTIME)).to_be_true
       expect(seccomp_has_syscall?(sb_gpu, jailer.SYS_SENDMSG)).to_be_true
       expect(seccomp_has_syscall?(sb_gpu, jailer.SYS_RECVMSG)).to_be_true
+    end
+  end
+
+  context "Audit Regressions: 64-bit VSync clamp, VmSpec/HyperionCtl Helios fields, HFB0 reboot sync, debug_trace & line limit" do
+    it "clamps 64-bit REG_VSYNC_PERIOD_NS writes using full 64-bit value instead of wrapping low 32 bits" do
+      pid = kvm_abi.getpid
+      shm_path = "/tmp/hyperion_test_vsync64_#{pid}.shm"
+      expect(create_temp_shm(shm_path, 4 * 1048576)).to_be_true
+
+      mut cfg = vmm.VmConfig.new_default("test-vsync64", 1_u32, 64_u64)
+      cfg.with_q35!(true)
+      cfg.add_shm_device!(shm_path, 4_u64, "shm0")
+      cfg.with_gpu_driver_mode!("helios-wddm")
+      match vmm.VirtualMachine.create(take cfg)
+        when Ok(vm)
+          bar2 = vm.helios_gpu_devices[0].bar2_gpa
+          # 0x1_0000_0000 ns (~4.29 s) has low 32 bits == 0! Must clamp to MAX (100 ms = 10 Hz), NOT MIN (4 ms = 250 Hz).
+          vm.handle_mmio_write!(bar2 + hgpu.REG_VSYNC_PERIOD_NS, 8_u32, 0x1_0000_0000_u64)
+          expect(vm.handle_mmio_read!(bar2 + hgpu.REG_VSYNC_PERIOD_NS, 8_u32)).to_eq(hgpu.HELIOS_VSYNC_MAX_NS)
+          # 32-bit write still works normally (8_333_333 ns = 120 Hz)
+          vm.handle_mmio_write!(bar2 + hgpu.REG_VSYNC_PERIOD_NS, 4_u32, 8_333_333_u64)
+          expect(vm.handle_mmio_read!(bar2 + hgpu.REG_VSYNC_PERIOD_NS, 4_u32)).to_eq(8_333_333_u64)
+
+          # Verify HyperionCtl vm.status and vm.shm_info expose Helios WDDM metadata & BAR4 SHM
+          req_st = match control.parse_hyperionctl_request("{\"id\":\"s1\",\"op\":\"vm.status\"}")
+            when Ok(r) then r
+            when Err(e) then expect(e).to_eq(""); return 0
+          end
+          rsp_st = control.dispatch_hyperionctl!(mut vm, req_st)
+          expect(rsp_st.ok).to_be_true
+          expect(rsp_st.payload_json).to_contain("\"gpu_driver_mode\":\"helios-wddm\"")
+          expect(rsp_st.payload_json).to_contain("\"helios_gpu\":true")
+
+          req_shm = match control.parse_hyperionctl_request("{\"id\":\"s2\",\"op\":\"vm.shm_info\"}")
+            when Ok(r) then r
+            when Err(e) then expect(e).to_eq(""); return 0
+          end
+          rsp_shm = control.dispatch_hyperionctl!(mut vm, req_shm)
+          expect(rsp_shm.ok).to_be_true
+          expect(rsp_shm.payload_json).to_contain("\"gpu_driver_mode\":\"helios-wddm\"")
+          expect(rsp_shm.payload_json).to_contain("\"id\":\"helios-gpu-bar4\"")
+          expect(rsp_shm.payload_json).to_contain("\"helios_irq_sock_path\"")
+
+          vm.shutdown_cleanup!
+        when Err(e)
+          expect(e).to_eq("")
+      end
+      _ = fs.remove_file(shm_path)
+    end
+
+    it "round-trips Helios GPU fields in VmSpec camelCase and snake_case JSON into VmConfig" do
+      camel_json = "{\"name\":\"wddm-camel\",\"vcpus\":2,\"ramMb\":256,\"gpuDriverMode\":\"helios-wddm\",\"heliosIrqSocketPath\":\"/tmp/camel.hirq\",\"heliosGpuSubclass\":2}"
+      spec_c = match control.VmSpec.from_json(camel_json)
+        when Ok(s) then s
+        when Err(e) then expect(e).to_eq(""); return 0
+      end
+      expect(spec_c.gpu_driver_mode).to_eq("helios-wddm")
+      expect(spec_c.helios_irq_socket_path).to_eq("/tmp/camel.hirq")
+      expect(spec_c.helios_gpu_subclass).to_eq(2_u8)
+
+      cfg_c = spec_c.to_vm_config
+      expect(cfg_c.gpu_driver_mode).to_eq("helios-wddm")
+      expect(cfg_c.helios_irq_sock_path).to_eq("/tmp/camel.hirq")
+      expect(cfg_c.helios_gpu_subclass).to_eq(2_u8)
+
+      rt_json = spec_c.to_json
+      spec_rt = match control.VmSpec.from_json(rt_json)
+        when Ok(s) then s
+        when Err(e) then expect(e).to_eq(""); return 0
+      end
+      expect(spec_rt.gpu_driver_mode).to_eq("helios-wddm")
+      expect(spec_rt.helios_irq_socket_path).to_eq("/tmp/camel.hirq")
+      expect(spec_rt.helios_gpu_subclass).to_eq(2_u8)
+
+      snake_json = "{\"name\":\"wddm-snake\",\"vcpus\":2,\"ram_mb\":256,\"gpu_driver_mode\":\"helios-wddm\",\"helios_irq_socket_path\":\"/tmp/snake.hirq\",\"helios_gpu_subclass\":0}"
+      spec_s = match control.VmSpec.from_json(snake_json)
+        when Ok(s) then s
+        when Err(e) then expect(e).to_eq(""); return 0
+      end
+      expect(spec_s.gpu_driver_mode).to_eq("helios-wddm")
+      expect(spec_s.helios_irq_socket_path).to_eq("/tmp/snake.hirq")
+      expect(spec_s.helios_gpu_subclass).to_eq(0_u8)
+    end
+
+    it "resets HFB0 dirty-rect history and forces 2 full syncs across warm reboot handoff" do
+      pid = kvm_abi.getpid
+      fb_path = "/tmp/hyperion_test_hfb0_reboot_#{pid}.fb"
+      _ = fs.remove_file(fb_path)
+
+      mut cfg1 = vmm.VmConfig.new_default("test-hfb0-rb1", 1_u32, 64_u64)
+      cfg1.with_display!(640_u32, 480_u32, fb_path)
+      mut cfg2 = vmm.VmConfig.new_default("test-hfb0-rb2", 1_u32, 64_u64)
+      cfg2.with_display!(640_u32, 480_u32, "")
+
+      match vmm.VirtualMachine.create(take cfg1)
+        when Ok(vm1)
+          # Simulate pre-reboot dirty history on vm1's live Hfb0Shm
+          expect(vm1.hfb0_devices.size).to_eq(1_u64)
+          vm1.hfb0_devices[0].prev_dirty_x = 10_u32
+          vm1.hfb0_devices[0].prev_dirty_y = 20_u32
+          vm1.hfb0_devices[0].prev_dirty_w = 100_u32
+          vm1.hfb0_devices[0].prev_dirty_h = 80_u32
+          vm1.hfb0_devices[0].full_sync_remaining = 0_u32
+
+          mut hfb_box = Array[fb_shm.Hfb0Shm].new
+          vm1.detach_hfb0_for_reboot!(hfb_box)
+          expect(hfb_box.size).to_eq(1_u64)
+          expect(hfb_box[0].full_sync_remaining).to_eq(2_u32)
+          expect(hfb_box[0].prev_dirty_w).to_eq(0_u32)
+          vm1.shutdown_cleanup!
+
+          match vmm.VirtualMachine.create(take cfg2)
+            when Ok(vm2)
+              hfb_box[0].prev_dirty_w = 50_u32
+              hfb_box[0].full_sync_remaining = 0_u32
+              vm2.attach_hfb0_from_reboot!(hfb_box, fb_path, 42_u64)
+              expect(vm2.hfb0_devices.size).to_eq(1_u64)
+              expect(vm2.hfb0_devices[0].full_sync_remaining).to_eq(2_u32)
+              expect(vm2.hfb0_devices[0].prev_dirty_x).to_eq(0_u32)
+              expect(vm2.hfb0_devices[0].prev_dirty_y).to_eq(0_u32)
+              expect(vm2.hfb0_devices[0].prev_dirty_w).to_eq(0_u32)
+              expect(vm2.hfb0_devices[0].prev_dirty_h).to_eq(0_u32)
+              vm2.shutdown_cleanup!
+            when Err(e)
+              expect(e).to_eq("")
+          end
+        when Err(e)
+          expect(e).to_eq("")
+      end
+      _ = fs.remove_file(fb_path)
+    end
+
+    it "classifies helios-gpu and qemu-xhci devices in debug_trace and enforces HyperionCtl line size bound" do
+      expect(debug_trace.trace_dev_name_to_id("helios-gpu")).to_eq(debug_trace.TRACE_DEV_HELIOS_GPU)
+      expect(debug_trace.trace_dev_name_to_id("helios-kmd")).to_eq(debug_trace.TRACE_DEV_HELIOS_GPU)
+      expect(debug_trace.trace_dev_name_to_id("qemu-xhci")).to_eq(debug_trace.TRACE_DEV_XHCI)
+      expect(debug_trace.trace_dev_name_to_id("xhci-msix")).to_eq(debug_trace.TRACE_DEV_XHCI)
+      expect(debug_trace.trace_dev_id_to_name(debug_trace.TRACE_DEV_HELIOS_GPU)).to_eq("helios-gpu")
+
+      expect(control.hyperionctl_line_len_valid?(0_u64)).to_be_true
+      expect(control.hyperionctl_line_len_valid?(control.HYPERIONCTL_MAX_LINE_BYTES)).to_be_true
+      expect(control.hyperionctl_line_len_valid?(control.HYPERIONCTL_MAX_LINE_BYTES + 1_u64)).to_be_false
     end
   end
 end
